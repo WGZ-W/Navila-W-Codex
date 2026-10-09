@@ -2286,7 +2286,7 @@ class DataCollatorForSupervisedDataset:
     def __call__(self, instances: Sequence[Dict]) -> Dict[str, torch.Tensor]:
         # input_ids, labels = tuple([instance[key] for instance in instances]
         #                           for key in ("input_ids", "labels"))
-        input_ids, labels, images, action_labels, history_images = [], [], [], [], []
+        input_ids, labels, images, action_labels, history_images, history_valid_masks = [], [], [], [], [], []
         for instance in instances:
             if not isinstance(instance["input_ids"], list):
                 input_ids.append(instance["input_ids"])
@@ -2304,6 +2304,12 @@ class DataCollatorForSupervisedDataset:
                     action_labels.append(action_label)
             if instance.get("history_images") is not None:
                 history_images.append(instance["history_images"])
+                history_valid_masks.append(
+                    instance.get(
+                        "history_valid_mask",
+                        torch.ones(instance["history_images"].shape[0], dtype=torch.bool),
+                    )
+                )
             # Note (kentang-mit@: we do not directly push tensors to
             # images, but list of tensors.
             if instance.get("image") is not None:
@@ -2349,6 +2355,9 @@ class DataCollatorForSupervisedDataset:
             if len(history_images) != len(input_ids):
                 raise ValueError("A batch cannot mix samples with and without history_images")
             batch["history_images"] = torch.stack(history_images)
+            batch["history_valid_mask"] = torch.stack(
+                [torch.as_tensor(mask, dtype=torch.bool) for mask in history_valid_masks]
+            )
 
         new_images = []
         # kentang-mit@: it is possible that some <image> tokens get removed

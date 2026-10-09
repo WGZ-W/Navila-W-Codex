@@ -39,6 +39,21 @@ class DataArguments:
     history_num_frames: int = 4
     fps: float = 0.0  # 0.0 means we do not use fps at all. Always sample the same number of frames.
 
+    # Instruction-guided keyframe selection.  Training applies the selector
+    # independently to the complete history carried by each sample.
+    enable_igks: bool = False
+    igks_threshold_scale: float = 0.5
+    igks_redundancy_threshold: float = 0.9
+    igks_device: str = "cpu"
+    igks_spacy_model: str = "en_core_web_sm"
+    igks_bert_model_path: str = "/mnt/sdc/weiguanzhao/Navila-W-Journal/bert"
+    igks_noun_classifier_path: str = (
+        "/mnt/sdc/weiguanzhao/Navila-W-Journal/bert/bert_scene_object_classifier.pt"
+    )
+    igks_siglip_model_path: str = "/mnt/sdc/weiguanzhao/Navila-W-Journal/siglip-base-patch16-224"
+    igks_detector_model_path: str = "/mnt/sdc/weiguanzhao/Navila-W-Journal/keyframe/yolov8n.pt"
+    igks_detector_confidence: float = 0.25
+
 
 @dataclass
 class ModelArguments:

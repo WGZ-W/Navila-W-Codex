@@ -27,6 +27,7 @@ import os, json
 from extern.hf.configuration_prismatic import OpenFlyConfig
 from extern.hf.modeling_prismatic import OpenVLAForActionPrediction
 from extern.hf.processing_prismatic import PrismaticImageProcessor, PrismaticProcessor
+from llava.igks import IGKSConfig, IGKSSelector
 
 
 AutoConfig.register("openvla", OpenFlyConfig)
@@ -436,10 +437,23 @@ def convert_to_action_id(action):
         result = 0
     return result
 
-def get_action(policy, processor, image_list, text, his, if_his=False, his_step=0):
+def get_action(
+    policy,
+    processor,
+    image_list,
+    text,
+    his,
+    if_his=False,
+    his_step=0,
+    selected_history=None,
+    history_valid_mask=None,
+):
 
     # Otherwise, generate new actions using the policy
-    image_list = get_images(image_list, if_his, his_step)
+    if selected_history is None:
+        image_list = get_images(image_list, if_his, his_step)
+    else:
+        image_list = [image_list[-1]]
 
     if isinstance(image_list, np.ndarray):
         img = image_list
@@ -455,11 +469,19 @@ def get_action(policy, processor, image_list, text, his, if_his=False, his_step=
     if processor is None:
         # NaVILA owns its tokenizer and image processor.  Its classifier always
         # returns one of the ten exact OpenFly vectors.
-        target_frames = int(getattr(policy.config, "num_video_frames", len(images)))
-        if images and len(images) < target_frames:
-            images = [images[0]] * (target_frames - len(images)) + images
-        images = images[-target_frames:]
-        action = policy.predict_action(image=images, instruction=prompt)
+        if selected_history is None:
+            target_frames = int(getattr(policy.config, "num_video_frames", len(images)))
+            if images and len(images) < target_frames:
+                images = [images[0]] * (target_frames - len(images)) + images
+            images = images[-target_frames:]
+            action = policy.predict_action(image=images, instruction=prompt)
+        else:
+            action = policy.predict_action(
+                image=images[-1],
+                history_images=selected_history,
+                history_valid_mask=history_valid_mask,
+                instruction=prompt,
+            )
     else:
         inputs = processor(prompt, images).to("cuda:0", dtype=torch.bfloat16)
         action = policy.predict_action(**inputs, unnorm_key="vlnv1", do_sample=False)
@@ -548,6 +570,50 @@ def main():
             trust_remote_code=True,
         ).to("cuda:0")
 
+    igks_selector = None
+    if processor is None:
+        igks_setting = os.environ.get("NAVILA_ENABLE_IGKS")
+        enable_igks = (
+            igks_setting.lower() not in {"0", "false", "no"}
+            if igks_setting is not None
+            else bool(getattr(policy.config, "enable_igks", False))
+        )
+        if enable_igks:
+            igks_selector = IGKSSelector(
+                IGKSConfig(
+                    capacity=int(getattr(policy.config, "history_num_frames", 4)),
+                    threshold_scale=float(
+                        os.environ.get(
+                            "IGKS_THRESHOLD_SCALE",
+                            getattr(policy.config, "igks_threshold_scale", 0.5),
+                        )
+                    ),
+                    redundancy_threshold=float(
+                        os.environ.get(
+                            "IGKS_REDUNDANCY_THRESHOLD",
+                            getattr(policy.config, "igks_redundancy_threshold", 0.9),
+                        )
+                    ),
+                    spacy_model=os.environ.get("IGKS_SPACY_MODEL", "en_core_web_sm"),
+                    bert_model_path=os.environ.get(
+                        "IGKS_BERT_MODEL_PATH", "/mnt/sdc/weiguanzhao/Navila-W-Journal/bert"
+                    ),
+                    noun_classifier_path=os.environ.get(
+                        "IGKS_NOUN_CLASSIFIER_PATH",
+                        "/mnt/sdc/weiguanzhao/Navila-W-Journal/bert/bert_scene_object_classifier.pt",
+                    ),
+                    siglip_model_path=os.environ.get(
+                        "IGKS_SIGLIP_MODEL_PATH",
+                        "/mnt/sdc/weiguanzhao/Navila-W-Journal/siglip-base-patch16-224",
+                    ),
+                    detector_model_path=os.environ.get(
+                        "IGKS_DETECTOR_MODEL_PATH",
+                        "/mnt/sdc/weiguanzhao/Navila-W-Journal/keyframe/yolov8n.pt",
+                    ),
+                    device=os.environ.get("IGKS_DEVICE", "cpu"),
+                )
+            )
+
     # Test metrics
     acc = 0
     stop = 0
@@ -587,6 +653,8 @@ def main():
             data_num += 1
             pos_list = item['pos']
             text = item['gpt_instruction']
+            if igks_selector is not None:
+                igks_selector.reset(text)
             start_postion = pos_list[0]
             start_yaw = item['yaw'][0]
             new_pose = [start_postion[0], start_postion[1], start_postion[2], start_yaw]
@@ -620,7 +688,23 @@ def main():
                     image = raw_image
                     
                     image_list.append(image)
-                    model_action = get_action(policy, processor, image_list, text, acts, if_his=True, his_step=2)
+                    selected_history = None
+                    history_valid_mask = None
+                    if igks_selector is not None:
+                        selected_history, history_valid_mask = igks_selector.get_memory()
+                    model_action = get_action(
+                        policy,
+                        processor,
+                        image_list,
+                        text,
+                        acts,
+                        if_his=True,
+                        his_step=2,
+                        selected_history=selected_history,
+                        history_valid_mask=history_valid_mask,
+                    )
+                    if igks_selector is not None:
+                        igks_selector.update(Image.fromarray(image).convert("RGB"), step)
                     acts.append(model_action)
                     new_pose = getPoseAfterMakeAction(new_pose, model_action)
                     print(f"Environment: {env_name}, Sample: {idx}, Step: {step}, Action: {model_action}, New position: {new_pose}")

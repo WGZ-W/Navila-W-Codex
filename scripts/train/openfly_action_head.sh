@@ -15,6 +15,11 @@ MODEL_PATH="${MODEL_PATH:-a8cheng/navila-llama3-8b-8f}"
 OUTPUT_DIR="${OUTPUT_DIR:-./checkpoints/navila-openfly-action-head}"
 GPUS_PER_NODE="${GPUS_PER_NODE:-1}"
 MASTER_PORT="${MASTER_PORT:-29500}"
+IGKS_DEVICE="${IGKS_DEVICE:-cpu}"
+IGKS_BERT_MODEL_PATH="${IGKS_BERT_MODEL_PATH:-/mnt/sdc/weiguanzhao/Navila-W-Journal/bert}"
+IGKS_NOUN_CLASSIFIER_PATH="${IGKS_NOUN_CLASSIFIER_PATH:-${IGKS_BERT_MODEL_PATH}/bert_scene_object_classifier.pt}"
+IGKS_SIGLIP_MODEL_PATH="${IGKS_SIGLIP_MODEL_PATH:-/mnt/sdc/weiguanzhao/Navila-W-Journal/siglip-base-patch16-224}"
+IGKS_DETECTOR_MODEL_PATH="${IGKS_DETECTOR_MODEL_PATH:-/mnt/sdc/weiguanzhao/Navila-W-Journal/keyframe/yolov8n.pt}"
 
 torchrun --standalone --nnodes=1 --nproc_per_node="${GPUS_PER_NODE}" --master_port="${MASTER_PORT}" \
     llava/train/train_mem.py \
@@ -31,6 +36,14 @@ torchrun --standalone --nnodes=1 --nproc_per_node="${GPUS_PER_NODE}" --master_po
     --enable_action_head True \
     --enable_history_mamba True \
     --history_num_frames 4 \
+    --enable_igks True \
+    --igks_threshold_scale 0.5 \
+    --igks_redundancy_threshold 0.9 \
+    --igks_device "${IGKS_DEVICE}" \
+    --igks_bert_model_path "${IGKS_BERT_MODEL_PATH}" \
+    --igks_noun_classifier_path "${IGKS_NOUN_CLASSIFIER_PATH}" \
+    --igks_siglip_model_path "${IGKS_SIGLIP_MODEL_PATH}" \
+    --igks_detector_model_path "${IGKS_DETECTOR_MODEL_PATH}" \
     --num_actions 10 \
     --action_head_dropout 0.1 \
     --action_loss_weight 1.0 \

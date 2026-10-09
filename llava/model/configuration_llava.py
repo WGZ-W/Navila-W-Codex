@@ -54,6 +54,9 @@ class LlavaConfig(PretrainedConfig):
         history_patch_size=32,
         history_hidden_size=768,
         history_depth=4,
+        enable_igks=False,
+        igks_threshold_scale=0.5,
+        igks_redundancy_threshold=0.9,
         **kwargs,
     ):
         super().__init__()
@@ -91,3 +94,6 @@ class LlavaConfig(PretrainedConfig):
         self.history_patch_size = history_patch_size
         self.history_hidden_size = history_hidden_size
         self.history_depth = history_depth
+        self.enable_igks = enable_igks
+        self.igks_threshold_scale = igks_threshold_scale
+        self.igks_redundancy_threshold = igks_redundancy_threshold

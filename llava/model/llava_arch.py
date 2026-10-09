@@ -350,6 +350,7 @@ class LlavaMetaForCausalLM(ABC):
         labels,
         images,
         history_images=None,
+        history_valid_mask=None,
     ):
 
         # Handle sequence parallelism
@@ -410,7 +411,11 @@ class LlavaMetaForCausalLM(ABC):
                 )
             history_parameter = next(history_mamba.parameters())
             history_images = history_images.to(device=history_parameter.device, dtype=history_parameter.dtype)
-            history_features = history_projector(history_mamba(history_images)).to(self.device)
+            if history_valid_mask is not None:
+                history_valid_mask = history_valid_mask.to(device=history_parameter.device, dtype=torch.bool)
+            history_features = history_projector(
+                history_mamba(history_images, valid_mask=history_valid_mask)
+            ).to(self.device)
             if history_features.shape[0] != input_ids.shape[0]:
                 raise ValueError(
                     f"Received history images for batch {history_features.shape[0]}, "
@@ -505,6 +510,14 @@ class LlavaMetaForCausalLM(ABC):
                     )
                     if history_features is not None:
                         cur_history_features = history_features[batch_idx]
+                        if history_valid_mask is not None:
+                            patches_per_frame = history_mamba.num_patches_per_frame
+                            cur_history_token_mask = history_valid_mask[batch_idx].repeat_interleave(
+                                patches_per_frame
+                            )
+                            cur_history_features = cur_history_features[
+                                cur_history_token_mask.to(cur_history_features.device)
+                            ]
                         cur_new_input_embeds.append(cur_history_features)
                         cur_new_labels.append(
                             torch.full(

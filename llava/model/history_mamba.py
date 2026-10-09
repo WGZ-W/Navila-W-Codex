@@ -61,7 +61,9 @@ class HistoryMamba(nn.Module):
         self.blocks = nn.ModuleList([VisionMambaBlock(hidden_size) for _ in range(depth)])
         self.norm = nn.LayerNorm(hidden_size, dtype=module_dtype)
 
-    def forward(self, images: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, images: torch.Tensor, valid_mask: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         if images.ndim != 5:
             raise ValueError(f"Expected history images [B,T,3,H,W], received {tuple(images.shape)}")
         batch_size, num_frames, channels, height, width = images.shape
@@ -73,13 +75,28 @@ class HistoryMamba(nn.Module):
                 f"received {tuple(images.shape)}"
             )
 
+        if valid_mask is None:
+            valid_mask = torch.ones(batch_size, num_frames, dtype=torch.bool, device=images.device)
+        else:
+            valid_mask = valid_mask.to(device=images.device, dtype=torch.bool)
+            if tuple(valid_mask.shape) != (batch_size, num_frames):
+                raise ValueError(
+                    f"Expected history valid mask [{batch_size},{num_frames}], received {tuple(valid_mask.shape)}"
+                )
+        # Valid frames are packed first.  Clearing trailing padding before the
+        # causal Mamba scan prevents it from changing any valid-frame state.
+        images = images * valid_mask[:, :, None, None, None].to(dtype=images.dtype)
+
         images = images.reshape(batch_size * num_frames, channels, height, width)
         patches = self.patch_embed(images).flatten(2).transpose(1, 2)
         patches = patches.reshape(batch_size, num_frames * self.num_patches_per_frame, self.hidden_size)
         hidden_states = patches + self.position_embedding.to(dtype=patches.dtype)
+        patch_mask = valid_mask.repeat_interleave(self.num_patches_per_frame, dim=1)
+        hidden_states = hidden_states * patch_mask.unsqueeze(-1).to(dtype=hidden_states.dtype)
         for block in self.blocks:
             hidden_states = block(hidden_states)
-        return self.norm(hidden_states)
+        hidden_states = self.norm(hidden_states)
+        return hidden_states * patch_mask.unsqueeze(-1).to(dtype=hidden_states.dtype)
 
 
 def build_history_mamba(config, checkpoint_path: Optional[str] = None) -> HistoryMamba:

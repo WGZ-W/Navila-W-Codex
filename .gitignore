@@ -45,6 +45,7 @@ checkpoints_bak
 ckpts*
 
 *.pt
+*.pdf
 
 playground
 */visualization/*

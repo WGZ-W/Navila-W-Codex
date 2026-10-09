@@ -10,10 +10,21 @@ from PIL import Image
 from torch.utils.data import Dataset, IterableDataset, get_worker_info
 
 from llava.constants import IGNORE_INDEX
+from llava.igks import IGKSConfig, IGKSSelector
 from llava.mm_utils import process_images
 from llava.model.action_head import action_vector_to_id, format_openfly_action_prompt
 from llava.utils.media import extract_media
 from llava.utils.tokenizer import tokenize_conversation
+
+
+def _empty_history_pixels(image_processor, num_frames: int) -> torch.Tensor:
+    size = getattr(image_processor, "crop_size", getattr(image_processor, "size", 384))
+    if isinstance(size, dict):
+        height = int(size.get("height", size.get("shortest_edge", 384)))
+        width = int(size.get("width", size.get("shortest_edge", height)))
+    else:
+        height = width = int(size)
+    return torch.zeros(num_frames, 3, height, width)
 
 
 class OpenFlyRLDSActionDataset(IterableDataset):
@@ -37,6 +48,28 @@ class OpenFlyRLDSActionDataset(IterableDataset):
         if self.shuffle_buffer_size <= 0:
             raise ValueError("OPENFLY_RLDS_SHUFFLE_BUFFER must be positive")
         self._iteration = 0
+        self.enable_igks = bool(getattr(data_args, "enable_igks", False))
+        self._igks_selector = None
+
+    def _get_igks_selector(self) -> IGKSSelector:
+        # Construct lazily so DataLoader workers never pickle loaded auxiliary
+        # models and each process owns its selector state.
+        if self._igks_selector is None:
+            self._igks_selector = IGKSSelector(
+                IGKSConfig(
+                    capacity=self.num_video_frames,
+                    threshold_scale=float(self.data_args.igks_threshold_scale),
+                    redundancy_threshold=float(self.data_args.igks_redundancy_threshold),
+                    spacy_model=self.data_args.igks_spacy_model,
+                    bert_model_path=self.data_args.igks_bert_model_path,
+                    noun_classifier_path=self.data_args.igks_noun_classifier_path,
+                    siglip_model_path=self.data_args.igks_siglip_model_path,
+                    detector_model_path=self.data_args.igks_detector_model_path,
+                    detector_confidence=float(self.data_args.igks_detector_confidence),
+                    device=self.data_args.igks_device,
+                )
+            )
+        return self._igks_selector
 
     @classmethod
     def _resolve_data_root(cls, data_path) -> tuple[Path, Path]:
@@ -80,23 +113,45 @@ class OpenFlyRLDSActionDataset(IterableDataset):
             raise ValueError("Every vln_history step must contain a non-empty language_instruction")
         return value.strip()
 
-    def _history_images(self, step) -> List[Image.Image]:
+    def _history_images(self, step, instruction: str) -> tuple[List[Image.Image], List[bool]]:
         try:
             history = step["observation"]["history_images"]
         except KeyError as error:
             raise ValueError("A vln_history step is missing observation.history_images") from error
         if getattr(history, "ndim", None) != 4 or history.shape[-1] != 3:
             raise ValueError(f"Expected history_images shaped [T,H,W,3], got {getattr(history, 'shape', None)}")
-        if len(history) == 0:
+        history_images = [Image.fromarray(frame).convert("RGB") for frame in history]
+        if self.enable_igks:
+            selected, mask, _, _ = self._get_igks_selector().select(instruction, history_images)
+            return selected, mask
+        if not history_images:
             raise ValueError("A vln_history step contains no history images")
-        history = list(history[-self.num_video_frames :])
-        history = [history[0]] * (self.num_video_frames - len(history)) + history
-        return [Image.fromarray(frame).convert("RGB") for frame in history]
+        history_images = history_images[-self.num_video_frames :]
+        history_images = [history_images[0]] * (self.num_video_frames - len(history_images)) + history_images
+        return history_images, [True] * self.num_video_frames
+
+    def _preprocess_history(
+        self, history_images: Sequence[Image.Image], history_mask: Sequence[bool]
+    ) -> torch.Tensor:
+        if len(history_images) > self.num_video_frames:
+            raise ValueError("IGKS returned more frames than its configured capacity")
+        if len(history_mask) != self.num_video_frames or sum(bool(value) for value in history_mask) != len(
+            history_images
+        ):
+            raise ValueError("History images and history_valid_mask are inconsistent")
+        if history_images:
+            valid_pixels = self.data_args.image_processor.preprocess(
+                list(history_images), return_tensors="pt"
+            )["pixel_values"]
+            output = valid_pixels.new_zeros((self.num_video_frames, *valid_pixels.shape[1:]))
+            output[: len(valid_pixels)] = valid_pixels
+            return output
+        return _empty_history_pixels(self.data_args.image_processor, self.num_video_frames)
 
     def _transform_step(self, step) -> Dict[str, torch.Tensor]:
         instruction = self._decode_instruction(step["language_instruction"])
         action_id = action_vector_to_id(step["action"])
-        history_images = self._history_images(step)
+        history_images, history_mask = self._history_images(step, instruction)
         current = Image.fromarray(step["observation"]["image_1"]).convert("RGB")
         conversation = [
             {
@@ -106,12 +161,13 @@ class OpenFlyRLDSActionDataset(IterableDataset):
         ]
         media = extract_media(conversation, self.data_args)
         input_ids = tokenize_conversation(conversation, self.tokenizer, add_generation_prompt=True)
-        history_pixels = self.data_args.image_processor.preprocess(history_images, return_tensors="pt")["pixel_values"]
+        history_pixels = self._preprocess_history(history_images, history_mask)
         return {
             "input_ids": input_ids,
             "labels": torch.full_like(input_ids, IGNORE_INDEX),
             "image": process_images(media["image"], self.data_args.image_processor, self.data_args),
             "history_images": history_pixels,
+            "history_valid_mask": torch.tensor(history_mask, dtype=torch.bool),
             "action_labels": torch.tensor(action_id, dtype=torch.long),
         }
 
@@ -185,6 +241,9 @@ class OpenFlyActionDataset(Dataset):
         self.num_video_frames = int(getattr(data_args, "history_num_frames", 4)) + 1
         if self.num_video_frames <= 0:
             raise ValueError("num_video_frames must be positive")
+        self.history_capacity = self.num_video_frames - 1
+        self.enable_igks = bool(getattr(data_args, "enable_igks", False))
+        self._igks_selector = None
 
         with open(data_path, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
@@ -197,6 +256,24 @@ class OpenFlyActionDataset(Dataset):
             self.samples.extend(self._expand_record(record))
         if not self.samples:
             raise ValueError(f"No OpenFly action samples were found in {data_path}")
+
+    def _get_igks_selector(self) -> IGKSSelector:
+        if self._igks_selector is None:
+            self._igks_selector = IGKSSelector(
+                IGKSConfig(
+                    capacity=self.history_capacity,
+                    threshold_scale=float(self.data_args.igks_threshold_scale),
+                    redundancy_threshold=float(self.data_args.igks_redundancy_threshold),
+                    spacy_model=self.data_args.igks_spacy_model,
+                    bert_model_path=self.data_args.igks_bert_model_path,
+                    noun_classifier_path=self.data_args.igks_noun_classifier_path,
+                    siglip_model_path=self.data_args.igks_siglip_model_path,
+                    detector_model_path=self.data_args.igks_detector_model_path,
+                    detector_confidence=float(self.data_args.igks_detector_confidence),
+                    device=self.data_args.igks_device,
+                )
+            )
+        return self._igks_selector
 
     @staticmethod
     def _instruction(record: Dict[str, Any]) -> str:
@@ -321,17 +398,41 @@ class OpenFlyActionDataset(Dataset):
 
     def __getitem__(self, index: int) -> Dict[str, torch.Tensor]:
         sample = self.samples[index]
-        paths = self._history_paths(sample)
-        pil_images = []
-        for path in paths:
-            with Image.open(path) as image:
-                pil_images.append(image.convert("RGB").copy())
+        if self.enable_igks:
+            explicit_images = sample.get("images")
+            if explicit_images:
+                if isinstance(explicit_images, (str, os.PathLike)):
+                    explicit_images = [explicit_images]
+                paths = [self._resolve_path(path, sample.get("episode_dir")) for path in explicit_images]
+                current_path, history_paths = paths[-1], paths[:-1]
+            else:
+                current_index = int(sample["frame_index"])
+                current_path = self._frame_path(sample, current_index)
+                history_paths = [self._frame_path(sample, frame_index) for frame_index in range(current_index)]
+            with Image.open(current_path) as image:
+                current_image = image.convert("RGB").copy()
+            history_images = []
+            for path in history_paths:
+                with Image.open(path) as image:
+                    history_images.append(image.convert("RGB").copy())
+            history_images, history_mask, _, _ = self._get_igks_selector().select(
+                sample["instruction"], history_images
+            )
+        else:
+            paths = self._history_paths(sample)
+            pil_images = []
+            for path in paths:
+                with Image.open(path) as image:
+                    pil_images.append(image.convert("RGB").copy())
 
-        current_image = pil_images[-1]
-        history_images = pil_images[:-1]
-        if not history_images:
-            history_images = [current_image]
-        history_images = [history_images[0]] * (self.num_video_frames - min(len(history_images), self.num_video_frames)) + history_images[-self.num_video_frames :]
+            current_image = pil_images[-1]
+            history_images = pil_images[:-1]
+            if not history_images:
+                history_images = [current_image]
+            history_images = [history_images[0]] * (
+                self.history_capacity - min(len(history_images), self.history_capacity)
+            ) + history_images[-self.history_capacity :]
+            history_mask = [True] * self.history_capacity
         conversation = [
             {
                 "from": "human",
@@ -342,12 +443,18 @@ class OpenFlyActionDataset(Dataset):
         input_ids = tokenize_conversation(conversation, self.tokenizer, add_generation_prompt=True)
         labels = torch.full_like(input_ids, IGNORE_INDEX)
         images = process_images(media["image"], self.data_args.image_processor, self.data_args)
-        history_pixels = self.data_args.image_processor.preprocess(history_images, return_tensors="pt")["pixel_values"]
+        if history_images:
+            valid_pixels = self.data_args.image_processor.preprocess(history_images, return_tensors="pt")["pixel_values"]
+            history_pixels = valid_pixels.new_zeros((self.history_capacity, *valid_pixels.shape[1:]))
+            history_pixels[: len(valid_pixels)] = valid_pixels
+        else:
+            history_pixels = _empty_history_pixels(self.data_args.image_processor, self.history_capacity)
         return {
             "input_ids": input_ids,
             "labels": labels,
             "image": images,
             "history_images": history_pixels,
+            "history_valid_mask": torch.tensor(history_mask, dtype=torch.bool),
             "action_labels": torch.tensor(sample["action_id"], dtype=torch.long),
         }
 

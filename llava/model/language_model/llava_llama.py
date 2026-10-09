@@ -132,6 +132,7 @@ class LlavaLlamaModel(LlavaMetaModel, LlavaMetaForCausalLM, PreTrainedModel):
         input_ids: torch.LongTensor = None,
         images: Optional[torch.FloatTensor] = None,
         history_images: Optional[torch.FloatTensor] = None,
+        history_valid_mask: Optional[torch.BoolTensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
         past_key_values: Optional[List[torch.FloatTensor]] = None,
@@ -176,6 +177,7 @@ class LlavaLlamaModel(LlavaMetaModel, LlavaMetaForCausalLM, PreTrainedModel):
                 labels,
                 images,
                 history_images,
+                history_valid_mask,
             )
 
         if action_forward and attention_mask is None:
@@ -298,6 +300,7 @@ class LlavaLlamaModel(LlavaMetaModel, LlavaMetaForCausalLM, PreTrainedModel):
         attention_mask: Optional[torch.Tensor] = None,
         image: Optional[Union[Image.Image, List[Image.Image]]] = None,
         history_images: Optional[Union[Image.Image, List[Image.Image], torch.FloatTensor]] = None,
+        history_valid_mask: Optional[Union[List[bool], torch.BoolTensor]] = None,
         instruction: Optional[str] = None,
         return_action_id: bool = False,
         **kwargs,
@@ -333,12 +336,21 @@ class LlavaLlamaModel(LlavaMetaModel, LlavaMetaForCausalLM, PreTrainedModel):
                 history_images = list(history_images) if isinstance(history_images, (list, tuple)) else [history_images]
                 num_history_frames = int(getattr(self.config, "history_num_frames", 4))
                 history_images = history_images[-num_history_frames:]
-                if not history_images:
-                    history_images = prompt_images
-                history_images = [history_images[0]] * (num_history_frames - len(history_images)) + history_images
-                history_images = self.get_vision_tower().image_processor.preprocess(
-                    history_images, return_tensors="pt"
-                )["pixel_values"].unsqueeze(0)
+                num_valid_history = len(history_images)
+                if history_valid_mask is None:
+                    history_valid_mask = [True] * num_valid_history + [False] * (
+                        num_history_frames - num_valid_history
+                    )
+                if history_images:
+                    valid_pixels = self.get_vision_tower().image_processor.preprocess(
+                        history_images, return_tensors="pt"
+                    )["pixel_values"]
+                    padded_pixels = valid_pixels.new_zeros((num_history_frames, *valid_pixels.shape[1:]))
+                    padded_pixels[:num_valid_history] = valid_pixels
+                    history_images = padded_pixels.unsqueeze(0)
+                else:
+                    image_size = int(getattr(self.config, "history_image_size", 384))
+                    history_images = torch.zeros(1, num_history_frames, 3, image_size, image_size)
 
         input_ids = input_ids.to(self.device)
         if attention_mask is None:
@@ -349,11 +361,22 @@ class LlavaLlamaModel(LlavaMetaModel, LlavaMetaForCausalLM, PreTrainedModel):
             images = images.to(device=self.device, dtype=self.dtype)
         if history_images is not None:
             history_images = history_images.to(device=self.device)
+            if history_valid_mask is None:
+                history_valid_mask = torch.ones(
+                    history_images.shape[:2], dtype=torch.bool, device=self.device
+                )
+            else:
+                history_valid_mask = torch.as_tensor(
+                    history_valid_mask, dtype=torch.bool, device=self.device
+                )
+                if history_valid_mask.ndim == 1:
+                    history_valid_mask = history_valid_mask.unsqueeze(0)
 
         outputs = self.forward(
             input_ids=input_ids,
             images=images,
             history_images=history_images,
+            history_valid_mask=history_valid_mask,
             attention_mask=attention_mask,
             return_action_logits=True,
             use_cache=False,

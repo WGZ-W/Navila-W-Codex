@@ -104,6 +104,9 @@ def prepare_config_for_training(
     config.tune_action_head = training_args.tune_action_head
     config.enable_history_mamba = model_args.enable_history_mamba
     config.history_num_frames = data_args.history_num_frames
+    config.enable_igks = data_args.enable_igks
+    config.igks_threshold_scale = data_args.igks_threshold_scale
+    config.igks_redundancy_threshold = data_args.igks_redundancy_threshold
     config.tune_history_mamba = training_args.tune_history_mamba
     config.tune_history_projector = training_args.tune_history_projector
     # set data args
