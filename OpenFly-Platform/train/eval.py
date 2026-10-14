@@ -28,6 +28,13 @@ from extern.hf.configuration_prismatic import OpenFlyConfig
 from extern.hf.modeling_prismatic import OpenVLAForActionPrediction
 from extern.hf.processing_prismatic import PrismaticImageProcessor, PrismaticProcessor
 from llava.igks import IGKSConfig, IGKSSelector
+from llava.navigation import (
+    LearnedCompletionController,
+    SubgoalCompletionClassifier,
+    build_subgoal_instruction,
+    load_decomposition,
+)
+from llava.navigation.subgoal_scorer import SigLIPSubgoalScorer
 
 
 AutoConfig.register("openvla", OpenFlyConfig)
@@ -500,6 +507,19 @@ def calculate_distance(point1, point2):
                      (point2[1] - point1[1])**2 + 
                      (point2[2] - point1[2])**2)
 
+
+def load_episode_decomposition(decomposition_root, episode_id, instruction):
+    if not decomposition_root:
+        return None
+    root = Path(decomposition_root)
+    if not root.is_dir():
+        raise FileNotFoundError(f"Decomposition directory does not exist: {root}")
+    path = root / f"{episode_id}.json"
+    if not path.is_file():
+        print(f"Warning: no decomposition for {episode_id}; using the original instruction")
+        return None
+    return load_decomposition(path, expected_instruction=instruction)
+
 def getPoseAfterMakeAction(new_pose, action):
     x, y, z, yaw = new_pose
 
@@ -614,6 +634,33 @@ def main():
                 )
             )
 
+    completion_controller = None
+    subgoal_scorer = None
+    completion_checkpoint = os.environ.get("SUBGOAL_COMPLETION_CHECKPOINT")
+    decomposition_root = os.environ.get("OPENFLY_DECOMPOSITION_ROOT")
+    if completion_checkpoint:
+        if processor is not None:
+            raise ValueError("Learned subgoal completion currently requires a NaVILA checkpoint")
+        if not decomposition_root:
+            raise ValueError("Set OPENFLY_DECOMPOSITION_ROOT when using SUBGOAL_COMPLETION_CHECKPOINT")
+        completion_device = os.environ.get("SUBGOAL_COMPLETION_DEVICE", "cpu")
+        completion_model = SubgoalCompletionClassifier.load_checkpoint(
+            completion_checkpoint, device=completion_device
+        )
+        completion_controller = LearnedCompletionController(
+            completion_model,
+            threshold=float(os.environ.get("SUBGOAL_COMPLETION_THRESHOLD", "0.7")),
+            confirmation_frames=int(os.environ.get("SUBGOAL_COMPLETION_CONFIRMATION_FRAMES", "2")),
+            min_steps=int(os.environ.get("SUBGOAL_COMPLETION_MIN_STEPS", "3")),
+        )
+        subgoal_scorer = SigLIPSubgoalScorer(
+            os.environ.get(
+                "SUBGOAL_SIGLIP_MODEL_PATH",
+                "/mnt/sdc/weiguanzhao/Navila-W-Journal/siglip-base-patch16-224",
+            ),
+            device=os.environ.get("SUBGOAL_SIGLIP_DEVICE", "cpu"),
+        )
+
     # Test metrics
     acc = 0
     stop = 0
@@ -622,7 +669,8 @@ def main():
 
     # Group by environment type
     env_groups = {}
-    for item in all_eval_info:
+    for eval_index, item in enumerate(all_eval_info):
+        item.setdefault("_eval_id", f"eval-{eval_index:06d}")
         env_type = item["image_path"].split("/")[0]  # Get environment type
         if env_type not in env_groups:
             env_groups[env_type] = []
@@ -652,7 +700,21 @@ def main():
             acts = []  # Reset action list
             data_num += 1
             pos_list = item['pos']
-            text = item['gpt_instruction']
+            original_text = item['gpt_instruction']
+            text = original_text
+            decomposition = None
+            subgoal_index = 0
+            completed_subgoals = []
+            hierarchical_finished = False
+            if completion_controller is not None:
+                decomposition = load_episode_decomposition(
+                    decomposition_root,
+                    str(item.get("episode_id", item["_eval_id"])),
+                    original_text,
+                )
+                completion_controller.reset()
+                if decomposition is not None:
+                    text = build_subgoal_instruction(decomposition.subgoals[0])
             if igks_selector is not None:
                 igks_selector.reset(text)
             start_postion = pos_list[0]
@@ -686,6 +748,12 @@ def main():
                     raw_image = env_bridge.get_camera_data()
                     cv2.imwrite("test/cur_img.jpg", raw_image)
                     image = raw_image
+                    current_pil = Image.fromarray(image).convert("RGB")
+
+                    if decomposition is not None:
+                        text = build_subgoal_instruction(
+                            decomposition.subgoals[subgoal_index], completed_subgoals
+                        )
                     
                     image_list.append(image)
                     selected_history = None
@@ -704,7 +772,43 @@ def main():
                         history_valid_mask=history_valid_mask,
                     )
                     if igks_selector is not None:
-                        igks_selector.update(Image.fromarray(image).convert("RGB"), step)
+                        igks_selector.update(current_pil, step)
+
+                    completion_decision = None
+                    if decomposition is not None:
+                        current_subgoal = decomposition.subgoals[subgoal_index]
+                        is_final_subgoal = subgoal_index == len(decomposition.subgoals) - 1
+                        next_subgoal = None if is_final_subgoal else decomposition.subgoals[subgoal_index + 1]
+                        score_current, score_next = subgoal_scorer.score(
+                            current_pil, current_subgoal, next_subgoal
+                        )
+                        completion_decision = completion_controller.observe(
+                            score_current=score_current,
+                            score_next=score_next,
+                            action_id=model_action,
+                            is_final=is_final_subgoal,
+                            max_steps=current_subgoal.max_steps,
+                        )
+                        complete_now = completion_decision.confirmed or completion_decision.timed_out
+                        print(
+                            f"Subgoal={current_subgoal.id} current={score_current:.3f} "
+                            f"next={score_next} completion={completion_decision.probability:.3f} "
+                            f"confirmed={completion_decision.confirmed} timed_out={completion_decision.timed_out}"
+                        )
+                        if complete_now:
+                            completed_subgoals.append(f"{current_subgoal.action} {current_subgoal.landmark}")
+                            if is_final_subgoal:
+                                hierarchical_finished = True
+                                model_action = 0
+                            else:
+                                subgoal_index += 1
+                                completion_controller.reset()
+                                next_instruction = build_subgoal_instruction(
+                                    decomposition.subgoals[subgoal_index], completed_subgoals
+                                )
+                                if igks_selector is not None:
+                                    igks_selector.reset(next_instruction)
+                                print(f"Switched to subgoal {decomposition.subgoals[subgoal_index].id}")
                     acts.append(model_action)
                     new_pose = getPoseAfterMakeAction(new_pose, model_action)
                     print(f"Environment: {env_name}, Sample: {idx}, Step: {step}, Action: {model_action}, New position: {new_pose}")
@@ -723,7 +827,18 @@ def main():
                         env_bridge.osr.append(1)
                     old_pose = new_pose
 
-                    if model_action == 0:
+                    allow_unconfirmed_stop = os.environ.get(
+                        "SUBGOAL_ALLOW_UNCONFIRMED_FINAL_STOP", "0"
+                    ) == "1"
+                    should_stop = model_action == 0 and (
+                        decomposition is None
+                        or hierarchical_finished
+                        or (
+                            subgoal_index == len(decomposition.subgoals) - 1
+                            and allow_unconfirmed_stop
+                        )
+                    )
+                    if should_stop:
                         stop_error = 0
                         break
                     step += 1

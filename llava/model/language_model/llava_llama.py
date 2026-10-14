@@ -44,7 +44,8 @@ class LlavaLlamaConfig(LlavaConfig):
 ## FIXME we will follow the convention to add a new class for CausalLM in the future
 class LlavaLlamaModel(LlavaMetaModel, LlavaMetaForCausalLM, PreTrainedModel):
     config_class = LlavaLlamaConfig
-    main_input_name = "input_embeds"
+    # main_input_name = "input_embeds"
+    main_input_name = "input_ids"
     supports_gradient_checkpointing = True
 
     def __init__(self, config: LlavaLlamaConfig = None, *args, **kwargs) -> None:
