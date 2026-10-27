@@ -1,0 +1,628 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{microtype}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage[margin=0.72in]{geometry}
+
+\newcommand{\method}{TSC-Nav}
+\newcommand{\dataset}{OpenFly}
+\newcommand{\todoresult}{\textit{TBD}}
+
+\title{Temporal Subgoal Completion for Hierarchical\\
+Vision-and-Language Aerial Navigation}
+
+\author{Anonymous Authors}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Long-horizon vision-and-language navigation requires an agent not only to
+predict low-level actions, but also to determine when one semantic stage of an
+instruction has been completed and the next stage should begin.  A single
+image--text similarity score is insufficient for this decision: a landmark can
+be visible long before it is reached, and action-oriented goals such as turning
+or passing an object are inherently temporal.  We present \method{}, a
+hierarchical navigation system that augments a NaVILA-based aerial navigation
+policy with structured instruction decomposition and a lightweight temporal
+subgoal-completion classifier.  The classifier combines current- and
+next-subgoal visual similarities, score dynamics, execution progress, and
+discrete action embeddings in a gated recurrent unit.  It is trained
+independently with weak supervision derived from subgoal-aligned trajectory
+segments, using episode-disjoint validation and a class-balanced binary loss.
+At test time, an episode-local controller applies minimum-duration,
+consecutive-confirmation, and timeout constraints before switching subgoals.
+The switch also resets goal-conditioned keyframe memory, while completion of
+the final subgoal produces a navigation stop.  We additionally define an
+OpenFly-adapted DILLM-style single-frame discriminator as a controlled baseline
+and provide an ablation protocol that isolates temporal modeling, next-goal
+evidence, action history, object grounding, and supervision quality.  This
+paper describes the implemented system and evaluation methodology; numerical
+results are intentionally left as placeholders until the full benchmark is
+run.
+\end{abstract}
+
+\section{Introduction}
+
+Vision-and-language navigation (VLN) maps a natural-language instruction and a
+stream of visual observations to a sequence of actions.  In aerial navigation,
+instructions frequently contain several ordered stages, for example, flying
+toward one building, turning at a landmark, and proceeding to a second
+building.  Treating the entire instruction as a single immutable prompt places
+two distinct burdens on one model: selecting the next physical action and
+tracking high-level task progress.
+
+Instruction decomposition reduces this burden by converting a long command
+into an ordered sequence of interpretable subgoals.  Decomposition alone,
+however, does not determine when to advance through the sequence.  Fixed-step
+switching ignores the variable duration of different subgoals.  A threshold on
+the current landmark similarity is also fragile because visibility is not
+equivalent to completion.  The relevant evidence is temporal: similarity may
+rise while approaching a landmark, peak near it, and fall after it has been
+passed; simultaneously, evidence for the next subgoal may increase.
+
+We address this issue with an independently trained temporal completion
+classifier.  The model is deliberately small: it consumes low-dimensional,
+causal features rather than raw pixels, while a frozen vision--language model
+provides semantic scores.  This separation allows the navigation policy and
+completion policy to be trained, validated, and replaced independently.
+
+The main contributions are:
+
+\begin{itemize}
+    \item a validated structured representation for decomposed navigation
+    instructions, including action, landmark, landmark type, termination
+    condition, and a step budget;
+    \item a causal temporal completion classifier that combines visual score
+    dynamics, next-subgoal evidence, progress, and action history;
+    \item a weakly supervised data construction and training pipeline with
+    episode-level data separation and imbalance-aware optimization;
+    \item an episode-local execution controller that integrates subgoal
+    switching, keyframe-memory reset, timeout recovery, and final stopping;
+    \item an OpenFly-adapted DILLM-style baseline and a controlled ablation
+    protocol for evaluating each component.
+\end{itemize}
+
+\section{Related Work}
+
+\subsection{Vision-and-Language Navigation}
+
+The Room-to-Room benchmark established instruction-following navigation in
+photorealistic environments~\cite{anderson2018r2r}.  Subsequent work has
+improved visual grounding, history modeling, and large-scale pretraining.
+Modern multimodal language models, including LLaVA-style architectures, provide
+a general interface for combining visual tokens and instructions
+\cite{liu2023llava}.  Our system uses a NaVILA-derived policy as the low-level
+action predictor and focuses on the complementary problem of hierarchical
+progress estimation.
+
+\subsection{Instruction Decomposition}
+
+DILLM-VLN uses an open-source language model to decompose long instructions
+into interpretable sub-instructions and introduces a multimodal fusion
+discriminator for sub-instruction completion~\cite{wang2025dillm}.  Its
+conceptual discriminator combines scene grounding, object grounding, action or
+orientation information, and sub-instruction text.  We retain the core insight
+that completion is multimodal, but formulate it as an explicitly supervised,
+episode-local temporal decision.  We also include the next subgoal as evidence
+for transitions.
+
+\subsection{Vision--Language Similarity and Temporal Modeling}
+
+CLIP introduced scalable contrastive image--text representation learning
+\cite{radford2021clip}.  SigLIP replaces the global contrastive softmax with a
+pairwise sigmoid loss and provides strong image--text embeddings
+\cite{zhai2023siglip}.  We freeze SigLIP and use normalized embedding dot
+products as semantic observations.  Temporal dependencies are modeled with a
+gated recurrent unit (GRU)~\cite{cho2014gru}, which supports efficient online
+updates through a compact hidden state.
+
+\section{Task Formulation}
+
+An episode contains a language instruction $I$, observations
+$o_{1:T}$, and discrete actions $a_{1:T}$ from an action set of size $A=10$.
+The instruction is decomposed into an ordered sequence
+
+\begin{equation}
+    \mathcal{G} = (g_1,g_2,\ldots,g_M).
+\end{equation}
+
+Each subgoal is represented as
+
+\begin{equation}
+g_m = (q_m, v_m, \ell_m, c_m, B_m),
+\end{equation}
+
+where $q_m$ is a unique identifier, $v_m$ is an action phrase, $\ell_m$
+is a landmark, $c_m$ is a termination condition, and $B_m$ is a maximum
+step budget.  The landmark type is either an object or a scene.
+
+At step $t$, the system maintains an active subgoal index $m_t$.  The action
+policy predicts
+
+\begin{equation}
+    a_t \sim \pi_\theta(a \mid o_t, H_t, g_{m_t}),
+\end{equation}
+
+where $H_t$ is the selected visual history.  A separate completion policy
+estimates
+
+\begin{equation}
+    p_t = P(y_t=1 \mid o_{1:t},a_{1:t},g_{m_t},g_{m_t+1}),
+\end{equation}
+
+where $y_t=1$ means that the active subgoal is in its completion window.
+The completion estimate is converted into a guarded transition decision rather
+than being applied as an unconstrained single-frame threshold.
+
+\section{System Overview}
+
+The complete system contains four interacting modules:
+
+\begin{enumerate}
+    \item a structured instruction-decomposition cache;
+    \item a NaVILA action policy with separate current-frame and historical
+    visual streams;
+    \item an instruction-guided keyframe selector (IGKS) that stores at most
+    four relevant historical frames;
+    \item the temporal subgoal-completion classifier and its online controller.
+\end{enumerate}
+
+The current image is encoded by the NaVILA vision tower.  Selected historical
+frames are encoded by an independent history module and projected into the
+language-model feature space.  The fused representation is used by a direct
+10-class OpenFly action head.  During evaluation, IGKS updates online within an
+episode.  The completion classifier observes semantic similarities and the
+predicted action, then decides whether the active subgoal should change.
+
+\begin{figure*}[t]
+\centering
+\fbox{\parbox{0.94\textwidth}{
+\centering
+Structured instruction $\rightarrow$ active subgoal prompt
+$\rightarrow$ NaVILA current/history policy $\rightarrow$ action\\[2mm]
+Current image $+$ current/next subgoals $\rightarrow$ frozen SigLIP scores
+$\rightarrow$ causal features $+$ action embedding $\rightarrow$ GRU
+$\rightarrow$ completion probability\\[2mm]
+Guarded controller $\rightarrow$ continue, switch subgoal and reset IGKS, or
+confirm final completion and stop
+}}
+\caption{Overview of the hierarchical navigation and temporal completion
+pipeline.  All completion features are causal.}
+\label{fig:overview}
+\end{figure*}
+
+\section{Structured Subgoal Representation}
+
+Decomposition files are validated before use.  Each file contains the original
+instruction, a normalized SHA-256 digest, backend metadata, and between one and
+32 subgoals.  IDs must be unique, text fields must be non-empty, landmark types
+must belong to a fixed vocabulary, and step budgets must be positive integers.
+The instruction digest prevents a cached decomposition from being silently
+applied to a different episode.
+
+For action prediction, the active prompt is constructed as
+
+\begin{equation}
+P_m = [v_m;\ell_m;c_m;R_m],
+\end{equation}
+
+where $R_m$ summarizes at most the three most recently completed subgoals.
+This retains limited task context without presenting the complete long
+instruction at every step.
+
+\section{Temporal Completion Classifier}
+
+\subsection{Frozen Semantic Scorer}
+
+Let $E_I(o_t)$ be the normalized SigLIP image embedding and $E_T(g)$ be a
+normalized text embedding for a subgoal landmark.  The current-subgoal score is
+
+\begin{equation}
+    s_t = E_I(o_t)^\top E_T(g_m).
+\end{equation}
+
+If a next subgoal exists, its score is
+
+\begin{equation}
+    n_t = E_I(o_t)^\top E_T(g_{m+1}).
+\end{equation}
+
+Text embeddings are cached by landmark type and landmark string.  The scorer is
+frozen both when constructing the training set and during online evaluation.
+Object landmarks use a prompt of the form ``a photo containing [landmark]'',
+whereas scene landmarks use ``a photo of [landmark]''.
+
+\subsection{Causal Numeric Features}
+
+For the active subgoal, a tracker maintains the previous score, the running
+peak, and the number of active steps.  The numeric feature vector is
+
+\begin{equation}
+\begin{split}
+\mathbf{x}_t = [&s_t,\; \Delta s_t,\; d_t,\; \bar n_t,\; r_t,\; u_t,\\
+                 &\mathbb{1}_{\mathrm{final}},\;
+                 \mathbb{1}_{\mathrm{next}}],
+\end{split}
+\label{eq:features}
+\end{equation}
+
+where
+
+\begin{align}
+\Delta s_t &= s_t-s_{t-1},\\
+d_t &= \max_{\tau\leq t}s_\tau-s_t,\\
+r_t &= n_t-s_t,\\
+u_t &= \min(k_t/B_m,2).
+\end{align}
+
+Here, $d_t$ represents the drop from the best observation of the current
+subgoal, $r_t$ measures whether the next subgoal is becoming more visually
+plausible, and $k_t$ is the number of steps spent on the active subgoal.  If no
+next subgoal exists, $\bar n_t=0$, $r_t=0$, and the explicit next-subgoal flag
+disambiguates missing data from a genuine zero similarity.
+
+\subsection{Action-Aware Recurrent Network}
+
+The discrete action is mapped to a 16-dimensional embedding $e(a_t)$.  An
+additional ID is reserved for padding or sequence start.  Numeric and action
+features are fused by
+
+\begin{equation}
+    \mathbf{z}_t = \mathrm{LN}\!\left(\mathrm{ReLU}
+    \left(W_f[\mathbf{x}_t;e(a_t)]+b_f\right)\right),
+\end{equation}
+
+where $W_f$ maps the 24-dimensional concatenated input to 64 dimensions.  A
+single-layer GRU produces
+
+\begin{equation}
+    \mathbf{h}_t = \mathrm{GRU}(\mathbf{z}_t,\mathbf{h}_{t-1}).
+\end{equation}
+
+The completion logit and probability are
+
+\begin{align}
+    q_t &= W_2\,\mathrm{Dropout}
+    \left(\mathrm{ReLU}(W_1\mathbf{h}_t+b_1)\right)+b_2,\\
+    p_t &= \sigma(q_t),
+\end{align}
+
+with a $64\rightarrow32\rightarrow1$ prediction head.  The model is small
+enough to run on CPU while the larger visual scorer runs on a separate GPU.
+
+\section{Weakly Supervised Training}
+
+\subsection{Subgoal Alignment}
+
+The data builder supports two alignment sources.  If step-level annotations are
+available, each pair $(\mathrm{episode\_id},t)$ is mapped to its active
+subgoal.  Otherwise, a pseudo-alignment is produced from subgoal budgets.  Let
+
+\begin{equation}
+    C_m = \sum_{j=1}^{m} B_j, \qquad C_0=0,
+\end{equation}
+
+and let an episode contain $T$ steps.  Step $t$ is assigned according to the
+scaled position
+
+\begin{equation}
+    \rho_t = \frac{(t+0.5)C_M}{T},
+\end{equation}
+
+choosing the subgoal $m$ for which $C_{m-1}\leq\rho_t<C_m$.  This creates a
+deterministic weak alignment but does not guarantee that the inferred boundary
+matches the true semantic completion event.
+
+\subsection{Completion Labels}
+
+For every contiguous segment assigned to one subgoal, the final $W$ frames are
+labeled positive:
+
+\begin{equation}
+    y_t = \mathbb{1}[t \geq t_{\mathrm{end}}-W+1].
+\end{equation}
+
+The default is $W=2$.  A short positive window is more robust to boundary
+ambiguity than a single positive frame and is consistent with consecutive-frame
+confirmation during inference.
+
+\subsection{Causal Sequence Construction}
+
+For every labeled step, training constructs a causal prefix ending at that
+step.  Prefixes are truncated to the most recent $L=16$ observations.  Variable
+lengths are packed before the GRU, so padding does not affect the final hidden
+state.  No future frame is visible to the classifier.
+
+Episodes, rather than individual frames or windows, are assigned to training
+and validation sets using a deterministic hash.  This avoids trajectory
+leakage caused by visually similar neighboring frames appearing in both sets.
+
+\subsection{Optimization}
+
+Because completion frames are rare, the classifier is trained with weighted
+binary cross entropy:
+
+\begin{equation}
+\mathcal{L} = -\frac{1}{N}\sum_i
+\left[w_+y_i\log\sigma(q_i)+(1-y_i)\log(1-\sigma(q_i))\right],
+\end{equation}
+
+where
+
+\begin{equation}
+    w_+ = \frac{N_-}{N_+}.
+\end{equation}
+
+We use AdamW, gradient clipping at 1.0, and select the checkpoint with the
+lowest validation loss.  SigLIP is not part of the optimization graph.
+
+\section{Online Subgoal Controller}
+
+At the beginning of every episode and after every subgoal switch, the
+controller resets the feature tracker, GRU hidden state, and confirmation
+counter.  A learned completion is accepted only when
+
+\begin{equation}
+    k_t \geq K_{\min}
+    \quad\text{and}\quad
+    p_{t-j}\geq\tau,\; j=0,\ldots,K_c-1,
+\end{equation}
+
+where the defaults are $K_{\min}=3$, $K_c=2$, and $\tau=0.7$.  Any frame below
+the threshold resets the consecutive counter.  Independently, $k_t\geq B_m$
+causes a timeout transition, preventing a failed classifier from deadlocking
+the episode.
+
+On a non-final transition, the system increments the subgoal index, rebuilds
+the action prompt, and resets IGKS so that historical frames are selected for
+the new semantic target.  Completion of the final subgoal sets the action to
+\textsc{Stop}.  By default, an unconfirmed \textsc{Stop} proposed by the action
+model cannot terminate hierarchical evaluation.
+
+\section{DILLM-Style Baseline}
+
+The original DILLM formulation uses a single-frame multimodal fusion
+discriminator with scene grounding, object grounding, orientation or action
+information, and sub-instruction text.  Direct reuse is unsuitable for OpenFly
+because DILLM assumes 36-view Matterport panoramas and precomputed object
+features.  In addition, our audit of the released code did not identify an
+explicit discriminator loss or completion-label training path; its batch-wide
+\texttt{finish\_flag.all()} condition and fixed three-step option schedule do
+not provide episode-local dynamic switching.
+
+We therefore define a task-adapted baseline that follows the conceptual MFD
+design while using the same supervision as \method{}.  The baseline concatenates
+single-frame scene similarity, optional YOLO-region object similarity, current
+action embedding, pose features, and a full subgoal text embedding.  A
+$D\rightarrow64\rightarrow1$ MLP predicts completion independently at every
+step.  It has no recurrent state, score derivative, peak-drop feature, or
+next-subgoal evidence.
+
+For a controlled architecture comparison, we additionally report an MLP that
+uses exactly the same per-step input fields as the recurrent model.  This
+separates the benefit of recurrence from the benefit of adding modalities.
+
+\section{Experimental Protocol}
+
+\subsection{Data and Evaluation}
+
+The action policy is trained on the OpenFly RLDS \texttt{vln\_history}
+dataset.  The available training cache contains 32,406 trajectories and
+450,646 action steps.  Completion examples are generated offline with a frozen
+SigLIP model.  The official evaluation configuration contains 807 episodes;
+each has a matching, instruction-hash-validated decomposition.
+
+All completion methods must share the same action checkpoint, decomposition,
+episode split, IGKS configuration, maximum episode length, and random seed.
+Thresholds are calibrated on validation episodes rather than selected on test
+episodes.
+
+\subsection{Baselines}
+
+We propose the following primary comparisons:
+
+\begin{enumerate}
+    \item \textbf{No decomposition}: the action policy receives the original
+    instruction for the entire episode;
+    \item \textbf{Fixed-3}: advance to the next subgoal every three steps;
+    \item \textbf{Fixed-budget}: advance when $k_t=B_m$;
+    \item \textbf{Current-score}: threshold only $s_t$;
+    \item \textbf{DILLM-style MFD}: the single-frame multimodal MLP described
+    above;
+    \item \textbf{Temporal GRU}: the proposed completion classifier.
+\end{enumerate}
+
+\subsection{Metrics}
+
+Frame-level classification metrics include precision, recall, F1, PR-AUC,
+ROC-AUC, and calibration error.  Accuracy is reported only as a secondary
+metric because the labels are imbalanced.  Boundary metrics include early
+switch rate, late switch rate, mean boundary offset, missed transitions, and
+timeout fraction.  End-to-end navigation metrics include success rate (SR),
+oracle success rate (OSR), navigation error (NE), SPL, path length, and final
+stop accuracy.
+
+\begin{table}[t]
+\centering
+\caption{Completion-classification results.  Values are placeholders until
+the complete evaluation is run.}
+\label{tab:classification}
+\small
+\begin{tabular}{lcccc}
+\toprule
+Method & Precision & Recall & F1 & PR-AUC \\
+\midrule
+Current-score & \todoresult & \todoresult & \todoresult & \todoresult \\
+DILLM-style MFD & \todoresult & \todoresult & \todoresult & \todoresult \\
+Temporal GRU & \todoresult & \todoresult & \todoresult & \todoresult \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{End-to-end OpenFly evaluation template.}
+\label{tab:navigation}
+\small
+\begin{tabular}{lccccc}
+\toprule
+Method & SR$\uparrow$ & OSR$\uparrow$ & NE$\downarrow$ & SPL$\uparrow$ & Len.$\downarrow$ \\
+\midrule
+No decomposition & \todoresult & \todoresult & \todoresult & \todoresult & \todoresult \\
+Fixed-3 & \todoresult & \todoresult & \todoresult & \todoresult & \todoresult \\
+Fixed-budget & \todoresult & \todoresult & \todoresult & \todoresult & \todoresult \\
+DILLM-style MFD & \todoresult & \todoresult & \todoresult & \todoresult & \todoresult \\
+Temporal GRU & \todoresult & \todoresult & \todoresult & \todoresult & \todoresult \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Ablation Studies}
+
+The following ablations isolate the source of any improvement:
+
+\begin{itemize}
+    \item remove $n_t$ and $r_t$ to test next-subgoal evidence;
+    \item remove action embeddings to test action history;
+    \item remove $d_t$ to test the ``passed landmark'' signal;
+    \item remove $u_t$ to quantify reliance on duration priors;
+    \item replace the GRU with a per-frame MLP;
+    \item replace landmark text with action--landmark--termination text;
+    \item add YOLO-region object grounding;
+    \item remove minimum-step, consecutive-confirmation, timeout, or IGKS-reset
+    guards one at a time;
+    \item compare pseudo-alignment, automatic visual alignment, and manually
+    verified boundaries;
+    \item vary the positive window $W\in\{1,2,3,5\}$.
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\caption{Ablation template.  ``Next'', ``Act.'', ``Peak'', and ``Prog.'' denote
+next-subgoal evidence, action embeddings, peak drop, and active progress.}
+\label{tab:ablation}
+\small
+\begin{tabular}{lcccccccc}
+\toprule
+Variant & GRU & Next & Act. & Peak & Prog. & Obj. & F1 & SR \\
+\midrule
+Per-frame MLP & -- & \checkmark & \checkmark & \checkmark & \checkmark & -- & \todoresult & \todoresult \\
+No next-goal score & \checkmark & -- & \checkmark & \checkmark & \checkmark & -- & \todoresult & \todoresult \\
+No action embedding & \checkmark & \checkmark & -- & \checkmark & \checkmark & -- & \todoresult & \todoresult \\
+No peak drop & \checkmark & \checkmark & \checkmark & -- & \checkmark & -- & \todoresult & \todoresult \\
+No progress prior & \checkmark & \checkmark & \checkmark & \checkmark & -- & -- & \todoresult & \todoresult \\
+Full temporal model & \checkmark & \checkmark & \checkmark & \checkmark & \checkmark & -- & \todoresult & \todoresult \\
+Full + object grounding & \checkmark & \checkmark & \checkmark & \checkmark & \checkmark & \checkmark & \todoresult & \todoresult \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Implementation and Reproducibility}
+
+The data builder supports deterministic episode sharding across GPUs.  Four
+workers independently run frozen SigLIP scoring and write JSONL parts, which are
+then concatenated.  The classifier itself is small and is trained on a single
+GPU.  In evaluation, the action policy, subgoal SigLIP scorer, and IGKS may be
+placed on separate devices.
+
+The implemented defaults are: 20 epochs, batch size 128, learning rate
+$10^{-3}$, weight decay $10^{-4}$, maximum sequence length 16, validation
+fraction 0.1, and random seed 42.  Runtime defaults are completion threshold
+0.7, two confirmation frames, and three minimum active steps.
+
+The repository provides executable entry points:
+
+\begin{verbatim}
+scripts/navigation/build_subgoal_completion_data.sh
+scripts/navigation/train_subgoal_completion.sh
+scripts/navigation/eval_with_subgoal_completion.sh
+\end{verbatim}
+
+Paths and hyperparameters can be overridden through environment variables.
+The default evaluator uses \texttt{OpenFly-Platform/configs/eval.json} and its
+807 matching decomposition files.
+
+\section{Limitations}
+
+The principal limitation is label quality.  Budget-proportional pseudo-labels
+may teach elapsed-time priors instead of semantic completion.  The visual
+scorer currently emphasizes landmark text and does not fully encode termination
+conditions such as passing, aligning, or turning.  Single-camera observations
+provide less scene coverage than DILLM's panoramic inputs.  The current feature
+set also lacks explicit distance-to-landmark supervision, object depth, and
+executed-pose changes.
+
+There is a minor train--test history discrepancy: training windows contain at
+most 16 steps, whereas the online GRU state can persist for the full subgoal.
+Moreover, the completion classifier receives the action proposed at the
+current observation; the previous executed action is represented only through
+the recurrent state.  Future work should compare this design with explicit
+previous-action and pose-delta inputs.
+
+Finally, weak supervision must not be evaluated on boundaries derived from the
+same heuristic without separate human or simulator-grounded validation.  Both
+frame-level and end-to-end navigation metrics are necessary to determine
+whether improved classification produces useful navigation behavior.
+
+\section{Conclusion}
+
+We formulated subgoal transition detection as a causal temporal classification
+problem within hierarchical aerial VLN.  The proposed system separates action
+selection from progress estimation, uses frozen semantic embeddings to keep
+training inexpensive, and applies explicit controller guards to stabilize
+online decisions.  Relative to fixed-step switching and single-frame
+discriminators, the formulation exposes the temporal evidence required to
+distinguish visibility from completion.  The provided DILLM-style baseline,
+ablation plan, and weak-supervision analysis establish a reproducible path for
+measuring these design choices once full experimental results are available.
+
+\begin{thebibliography}{9}
+
+\bibitem{anderson2018r2r}
+P. Anderson, Q. Wu, D. Teney, J. Bruce, M. Johnson, N. S\"underhauf,
+I. Reid, S. Gould, and A. van den Hengel,
+``Vision-and-Language Navigation: Interpreting Visually-Grounded Navigation
+Instructions in Real Environments,''
+in \emph{Proc. IEEE Conf. Computer Vision and Pattern Recognition}, 2018.
+
+\bibitem{liu2023llava}
+H. Liu, C. Li, Q. Wu, and Y. J. Lee,
+``Visual Instruction Tuning,''
+in \emph{Advances in Neural Information Processing Systems}, 2023.
+
+\bibitem{wang2025dillm}
+J. Wang, T. Wang, W. Cai, L. Xu, and C. Sun,
+``Boosting Efficient Reinforcement Learning for Vision-and-Language Navigation
+With Open-Sourced LLM,''
+\emph{IEEE Robotics and Automation Letters}, vol. 10, no. 1, pp. 613--620,
+2025, doi: 10.1109/LRA.2024.3511402.
+
+\bibitem{radford2021clip}
+A. Radford et al.,
+``Learning Transferable Visual Models From Natural Language Supervision,''
+in \emph{Proc. International Conference on Machine Learning}, 2021.
+
+\bibitem{zhai2023siglip}
+X. Zhai, B. Mustafa, A. Kolesnikov, and L. Beyer,
+``Sigmoid Loss for Language Image Pre-Training,''
+in \emph{Proc. IEEE/CVF International Conference on Computer Vision}, 2023.
+
+\bibitem{cho2014gru}
+K. Cho, B. van Merri\"enboer, C. Gulcehre, D. Bahdanau, F. Bougares,
+H. Schwenk, and Y. Bengio,
+``Learning Phrase Representations using RNN Encoder--Decoder for Statistical
+Machine Translation,''
+in \emph{Proc. Conference on Empirical Methods in Natural Language Processing},
+2014.
+
+\end{thebibliography}
+
+\end{document}
