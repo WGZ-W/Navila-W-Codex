@@ -11,23 +11,36 @@ core.*
 captioner_bk/
 slurm-logs/
 captioner/
-hostfile
 *_dev.py
 *_dev.sh
 *.ipynb
 
-
 # Python
-__pycache__
-*.pyc
-*.egg-info
-dist
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Test and tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
 
 # Log
 *.log
 *.log.*
+/logs/
 
-# Data
+# Generated completion features, labels, and worker shards
+/data/subgoal_completion/
+
+# Keep dataset examples eligible for version control
 !**/alpaca-data-conversation.json
 
 # Editor
@@ -45,6 +58,9 @@ checkpoints_bak
 ckpts*
 
 *.pt
+*.pth
+*.ckpt
+*.safetensors
 *.pdf
 
 playground
