@@ -85,10 +85,13 @@ class LlavaMetaModel(ABC):
                 if osp.isfile(candidate):
                     history_projector_checkpoint = candidate
             self.history_mamba = build_history_mamba(config, history_mamba_checkpoint)
+            history_projector_dtype = eval(config.model_dtype)
+            if getattr(config, "trainable_params_fp32", False) and getattr(config, "tune_history_projector", False):
+                history_projector_dtype = torch.float32
             self.history_projector = torch.nn.Linear(
                 config.history_hidden_size,
                 self.llm.config.hidden_size,
-                dtype=eval(config.model_dtype),
+                dtype=history_projector_dtype,
             )
             if history_projector_checkpoint:
                 self.history_projector.load_state_dict(torch.load(history_projector_checkpoint, map_location="cpu"))

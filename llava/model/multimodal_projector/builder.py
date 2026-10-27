@@ -27,13 +27,16 @@ from .base_projector import MultimodalProjector, MultimodalProjectorConfig
 def build_mm_projector(model_type_or_path: str, config: PretrainedConfig) -> PreTrainedModel:
     if model_type_or_path is None:
         return None
+    projector_dtype = eval(config.model_dtype)
+    if getattr(config, "trainable_params_fp32", False) and getattr(config, "tune_mm_projector", False):
+        projector_dtype = torch.float32
 
     ## load from pretrained model
     if config.resume_path:
         assert os.path.exists(model_type_or_path), f"Resume mm projector path {model_type_or_path} does not exist!"
-        return MultimodalProjector.from_pretrained(model_type_or_path, config, torch_dtype=eval(config.model_dtype))
+        return MultimodalProjector.from_pretrained(model_type_or_path, config, torch_dtype=projector_dtype)
     ## build from scratch
     else:
         mm_projector_cfg = MultimodalProjectorConfig(model_type_or_path)
-        mm_projector = MultimodalProjector(mm_projector_cfg, config).to(eval(config.model_dtype))
+        mm_projector = MultimodalProjector(mm_projector_cfg, config).to(projector_dtype)
         return mm_projector

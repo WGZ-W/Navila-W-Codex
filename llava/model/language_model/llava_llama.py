@@ -72,7 +72,10 @@ class LlavaLlamaModel(LlavaMetaModel, LlavaMetaForCausalLM, PreTrainedModel):
 
         reference_parameter = next(self.get_llm().parameters())
         if not reference_parameter.is_meta:
-            self.action_head.to(device=reference_parameter.device, dtype=reference_parameter.dtype)
+            head_dtype = reference_parameter.dtype
+            if getattr(self.config, "trainable_params_fp32", False) and getattr(self.config, "tune_action_head", False):
+                head_dtype = torch.float32
+            self.action_head.to(device=reference_parameter.device, dtype=head_dtype)
 
         resume_path = getattr(self.config, "resume_path", None)
         if resume_path:
@@ -233,7 +236,7 @@ class LlavaLlamaModel(LlavaMetaModel, LlavaMetaForCausalLM, PreTrainedModel):
                     )
                 if ((action_labels < 0) | (action_labels >= self.config.num_actions)).any():
                     raise ValueError(f"Action labels must be in [0, {self.config.num_actions - 1}]")
-                action_loss = F.cross_entropy(action_logits, action_labels)
+                action_loss = F.cross_entropy(action_logits.float(), action_labels)
                 action_loss = action_loss * getattr(self.config, "action_loss_weight", 1.0)
             return SequenceClassifierOutputWithPast(
                 loss=action_loss,

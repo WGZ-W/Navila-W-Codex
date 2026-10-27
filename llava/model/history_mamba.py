@@ -102,6 +102,10 @@ class HistoryMamba(nn.Module):
 def build_history_mamba(config, checkpoint_path: Optional[str] = None) -> HistoryMamba:
     dtype = getattr(config, "model_dtype", "torch.float16")
     dtype = eval(dtype) if isinstance(dtype, str) else dtype
+    if getattr(config, "trainable_params_fp32", False) and getattr(config, "tune_history_mamba", False):
+        # In particular, do not round Mamba's A_log and D master parameters.
+        # CUDA AMP handles low-precision activations in the fused Mamba kernel.
+        dtype = torch.float32
     model = HistoryMamba(
         num_frames=getattr(config, "history_num_frames", 4),
         image_size=getattr(config, "history_image_size", 384),
