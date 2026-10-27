@@ -22,7 +22,6 @@ from transformers import AutoConfig, PretrainedConfig, PreTrainedModel
 
 from .clip_encoder import CLIPVisionTower, CLIPVisionTowerS2
 from .intern_encoder import InternVisionTower, InternVisionTowerS2
-from .radio_encoder import RADIOVisionTower
 from .siglip_encoder import SiglipVisionTower, SiglipVisionTowerS2
 
 
@@ -47,6 +46,12 @@ def build_vision_tower(model_name_or_path: str, config: PretrainedConfig) -> Pre
         else:
             vision_tower = InternVisionTower(model_name_or_path, config=config, drop_path_rate=drop_path_rate)
     elif "radio" in vision_tower_name:
+        # RADIO's optional visualization utility imports Hugging Face's
+        # ``datasets`` package.  Import it only for RADIO checkpoints so an
+        # unrelated local package named ``datasets`` cannot break SigLIP/CLIP
+        # model loading (for example OpenFly-Platform/train/datasets).
+        from .radio_encoder import RADIOVisionTower
+
         vision_tower = RADIOVisionTower(model_name_or_path, config)
     elif "clip" in vision_tower_name:
         if use_s2:
