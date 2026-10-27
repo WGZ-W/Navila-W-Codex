@@ -38,11 +38,19 @@ from llava.constants import (
     IMAGE_TOKEN_INDEX,
 )
 from llava.data import make_supervised_data_module
+from llava.data.rlds_pipeline import RLDSPipelineConfig
 from llava.mm_utils import process_image
+from llava.memory import model_memory_inventory, record_memory
 from llava.model import *
+from llava.model.openfly_lora import (
+    apply_openfly_lora, is_openfly_lora, load_openfly_lora, read_openfly_lora,
+    validate_openfly_lora_args,
+)
 from llava.train.args import DataArguments, ModelArguments, TrainingArguments
 from llava.train.callbacks.autoresume_callback import AutoResumeCallback
 from llava.train.llava_trainer import LLaVATrainer, VILADPOTrainer
+from llava.train.checkpoint import validate_split_checkpoint
+from llava.train.numerics import promote_trainable_parameters
 from llava.train.sequence_parallel import set_pg_manager
 from llava.train.utils import (
     get_checkpoint_path,
@@ -118,7 +126,7 @@ def get_mm_adapter_state_maybe_zero_3(named_params, keys_to_match):
 def find_all_linear_names(model, lora_llm, lora_vt):
     cls = torch.nn.Linear
     lora_module_names = set()
-    multimodal_keywords = ["mm_projector", "vision_resampler", "action_head"]
+    multimodal_keywords = ["mm_projector", "vision_resampler", "action_head", "history_mamba", "history_projector"]
     assert lora_llm or lora_vt, "Not applying LoRA to any of the modules..."
 
     if not lora_llm:
@@ -149,9 +157,12 @@ def safe_save_model_for_hf_trainer(trainer: transformers.Trainer, output_dir: st
 
     state_dict = trainer.model.state_dict()
     if trainer.args.should_save:
+        record_memory("before_final_cpu_export")
         cpu_state_dict = {key: value.cpu() for key, value in state_dict.items()}
+        record_memory("after_final_cpu_export")
         del state_dict
         trainer._save(output_dir, state_dict=cpu_state_dict)  # noqa
+        record_memory("after_final_model_save")
 
 
 def smart_tokenizer_and_embedding_resize(
@@ -390,6 +401,11 @@ def train():
 
     parser = HfArgumentParser((ModelArguments, DataArguments, TrainingArguments))
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
+    if model_args.enable_action_head:
+        RLDSPipelineConfig.from_env()  # Reject invalid resource bounds before loading the 8B base.
+    openfly_lora = model_args.enable_action_head and training_args.lora_enable
+    if openfly_lora:
+        validate_openfly_lora_args(training_args)
 
     if model_args.enable_action_head:
         if model_args.num_actions != 10:
@@ -440,13 +456,33 @@ def train():
         print(f"Models has been ready under {training_args.output_dir}. Skipp training")
         exit(0)
 
-    if resume_path:
+    lora_source = None
+    if is_openfly_lora(model_args.model_name_or_path):
+        if not openfly_lora:
+            raise ValueError("An OpenFly LoRA model requires LoRA mode; use a split base checkpoint for frozen mode")
+        lora_source = model_args.model_name_or_path
+    if resume_path and model_args.enable_action_head:
+        if is_openfly_lora(resume_path) != openfly_lora:
+            raise ValueError("Cannot switch frozen/LoRA mode while restoring an optimizer. Choose a new OUTPUT_DIR.")
+        if openfly_lora:
+            lora_source = resume_path
+
+    if lora_source:
+        metadata = read_openfly_lora(lora_source, training_args.world_size if resume_path else None)
+        config = AutoConfig.from_pretrained(lora_source, trust_remote_code=True)
+        config.resume_path = config._name_or_path = metadata["base_model"]
+        model_cls = LlavaLlamaModel
+        resume_from_checkpoint = bool(resume_path)
+        mprint(f"OpenFly LoRA base model: {metadata['base_model']}; adapter source: {lora_source}")
+    elif resume_path:
         resume_from_checkpoint = True
         if training_args.lora_enable:
             model_cls = LlavaLlamaModel
             config = LlavaLlamaConfig.from_pretrained(model_args.model_name_or_path, resume=resume_from_checkpoint)
             config.resume_path = model_args.model_name_or_path
         else:
+            if os.path.isdir(os.path.join(resume_path, "llm")):
+                validate_split_checkpoint(resume_path, training_args.world_size)
             config = AutoConfig.from_pretrained(resume_path, trust_remote_code=True)
             config.resume_path = resume_path
             model_cls = eval(config.architectures[0])
@@ -478,6 +514,7 @@ def train():
 
     ## extra configurations
     prepare_config_for_training(config, model_args, training_args, data_args)
+    record_memory("before_model_load")
     model = model_cls(
         config=config,
         attn_implementation="flash_attention_2",
@@ -485,6 +522,11 @@ def train():
         cache_dir=training_args.cache_dir,
         **bnb_model_from_pretrained_args,
     )
+    record_memory("after_model_load", model_parameters=model_memory_inventory(model))
+    if resume_path and not training_args.lora_enable:
+        # Set only after successful construction, never deserialize this marker
+        # from model config: Trainer uses it to avoid a second 8B model load.
+        model._preloaded_checkpoint_path = os.path.realpath(resume_path)
 
     if not resume_path or training_args.lora_enable:
         if model_args.mlp_path is not None:
@@ -553,7 +595,14 @@ def train():
 
             model.get_input_embeddings().register_forward_hook(make_inputs_require_grad)
 
-    if training_args.lora_enable:
+    if openfly_lora:
+        if lora_source:
+            model = load_openfly_lora(model, lora_source, trainable=True, args=training_args)
+        else:
+            model = apply_openfly_lora(model, training_args, model_args.model_name_or_path)
+        mprint("OpenFly training mode: LoRA on LLaMA only; base LLM and vision tower frozen")
+        model.print_trainable_parameters()
+    elif training_args.lora_enable:
         from peft import LoraConfig, PeftModel, get_peft_model
 
         lora_config = LoraConfig(
@@ -595,7 +644,10 @@ def train():
         model.print_trainable_parameters()
 
     # currently assume fft for mm projector
-    if training_args.lora_enable:
+    if openfly_lora:
+        # apply/load_openfly_lora already configured both adapters and branches.
+        pass
+    elif training_args.lora_enable:
         if not training_args.lora_llm:
             model.get_llm().requires_grad_(training_args.tune_language_model)
         if model.get_vision_tower():
@@ -730,11 +782,17 @@ def train():
                     if training_args.bf16 and module.weight.dtype == torch.float32:
                         module = module.to(torch.bfloat16)
 
+    if training_args.trainable_params_fp32:
+        promoted = promote_trainable_parameters(model)
+        mprint(f"FP32 trainable master parameters enabled; promoted {promoted:,} elements before optimizer/DDP setup")
+
+    record_memory("before_dataset_build")
     data_module = make_supervised_data_module(
         tokenizer=tokenizer,
         data_args=data_args,
         training_args=training_args,
     )
+    record_memory("after_dataset_build")
 
     # Add a training step_end callback to check whether to autosuspend.
     callbacks = [AutoResumeCallback()]
@@ -786,7 +844,7 @@ def train():
     )
 
     # trainer.evaluate()
-    trainer.train(resume_from_checkpoint=resume_from_checkpoint)
+    trainer.train(resume_from_checkpoint=resume_path if resume_from_checkpoint else None)
 
     if training_args.debug_e2e:
         exit()
@@ -796,7 +854,9 @@ def train():
     model.llm.config.use_cache = True
     model.config.resume_path = model.config._name_or_path = training_args.output_dir
     ## TODO handle lora for new initialization
-    if training_args.lora_enable:
+    if openfly_lora:
+        trainer.save_model(training_args.output_dir, _internal_call=True)
+    elif training_args.lora_enable:
         state_dict = get_peft_state_maybe_zero_3(model.named_parameters(), training_args.lora_bias)
         non_lora_state_dict = get_peft_state_non_lora_maybe_zero_3(model.named_parameters())
         if training_args.local_rank == 0 or training_args.local_rank == -1:

@@ -20,18 +20,24 @@ import json
 import os
 import random
 import time
+import weakref
 from typing import Dict, List, Optional
 
 import torch
 import torch.distributed as dist
 from torch import nn
 from torch.utils.data import ConcatDataset, Dataset, DistributedSampler, IterableDataset, RandomSampler, Sampler
-from transformers import PreTrainedModel, Trainer
+from transformers import PreTrainedModel, Trainer, TrainerCallback
 from transformers.modeling_utils import unwrap_model
 from transformers.trainer import ALL_LAYERNORM_LAYERS  # ShardedDDPOption,
 from transformers.trainer import get_parameter_names, has_length, is_sagemaker_mp_enabled, logger
 
 from llava.train.sequence_parallel import get_pg_manager
+from llava.train.checkpoint import validate_split_checkpoint
+from llava.memory import get_memory_recorder, record_memory
+from llava.train.memory import TrainingMemoryCallback
+from llava.model.openfly_lora import is_openfly_lora, read_openfly_lora, save_openfly_lora
+from llava.train.numerics import FiniteParametersCallback, check_gradient_norm, check_named_tensors, require_finite
 from llava.trl.trainer import DPOTrainer
 
 
@@ -48,6 +54,14 @@ def maybe_zero_3(param, ignore_status=False, name=None):
     else:
         param = param.detach().cpu().clone()
     return param
+
+
+def get_decay_parameter_names(model):
+    candidates = set(get_parameter_names(model, ALL_LAYERNORM_LAYERS))
+    return {
+        name for name, parameter in model.named_parameters()
+        if name in candidates and "bias" not in name and not getattr(parameter, "_no_weight_decay", False)
+    }
 
 
 def get_peft_state_non_lora_maybe_zero_3(named_params, require_grad_only=True):
@@ -483,8 +497,7 @@ class VILADPOTrainer(DPOTrainer):
         opt_model = self.model
 
         if self.optimizer is None:
-            decay_parameters = get_parameter_names(opt_model, ALL_LAYERNORM_LAYERS)
-            decay_parameters = [name for name in decay_parameters if "bias" not in name]
+            decay_parameters = get_decay_parameter_names(opt_model)
             if self.args.mm_projector_lr is not None:
                 projector_parameters = [name for name, _ in opt_model.named_parameters() if "mm_projector" in name]
                 optimizer_grouped_parameters = [
@@ -579,7 +592,141 @@ class VILADPOTrainer(DPOTrainer):
             return self.model.save_pretrained(output_dir, state_dict=state_dict)
 
 
+class _SplitResumeBatchStateCallback(TrainerCallback):
+    def __init__(self, trainer):
+        self.trainer = weakref.proxy(trainer)
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        if self.trainer._resuming_split_checkpoint:
+            state.train_batch_size = self.trainer._train_batch_size
+
+
 class LLaVATrainer(Trainer):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._numerical_checks = {}
+        self._last_grad_norm = None
+        self._numerical_hook_handles = []
+        self._resuming_split_checkpoint = False
+        self.add_callback(_SplitResumeBatchStateCallback(self))
+        if get_memory_recorder() is not None:
+            self.add_callback(TrainingMemoryCallback())
+        if getattr(self.args, "fail_on_nonfinite", False):
+            self.add_callback(FiniteParametersCallback())
+            for name in ("mm_projector", "history_mamba", "history_projector", "action_head"):
+                module = getattr(unwrap_model(self.model), name, None)
+                if module is not None:
+                    def record_finiteness(module, inputs, output, stage=name):
+                        if torch.is_tensor(output):
+                            self._numerical_checks[stage] = torch.isfinite(output.detach()).all()
+                    self._numerical_hook_handles.append(module.register_forward_hook(record_finiteness))
+
+    def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
+        self._resuming_split_checkpoint = False
+        if is_openfly_lora(resume_from_checkpoint):
+            if not self.args.lora_enable or self.is_deepspeed_enabled or self.is_fsdp_enabled:
+                raise ValueError("An OpenFly LoRA checkpoint requires LoRA mode with DDP")
+            read_openfly_lora(resume_from_checkpoint, self.args.world_size)
+            target = unwrap_model(self.model if model is None else model)
+            checkpoint = os.path.realpath(resume_from_checkpoint)
+            if getattr(target, "_preloaded_openfly_lora_path", None) != checkpoint:
+                raise ValueError("OpenFly LoRA adapters and navigation branches must be preloaded before resuming")
+            delattr(target, "_preloaded_openfly_lora_path")
+            self._resuming_split_checkpoint = True
+            if self.is_world_process_zero():
+                print(f"Resuming OpenFly LoRA checkpoint: {checkpoint}; restoring optimizer, scheduler, step and RNG", flush=True)
+            return
+        root_weights = any(
+            os.path.isfile(os.path.join(resume_from_checkpoint, name))
+            for name in (
+                "pytorch_model.bin", "model.safetensors", "pytorch_model.bin.index.json", "model.safetensors.index.json"
+            )
+        )
+        if (
+            root_weights
+            or not os.path.isdir(os.path.join(resume_from_checkpoint, "llm"))
+            or getattr(self.args, "lora_enable", False)
+        ):
+            return super()._load_from_checkpoint(resume_from_checkpoint, model=model)
+        if self.is_deepspeed_enabled or self.is_fsdp_enabled:
+            raise ValueError("Split NaVILA checkpoint resumption through this adapter requires DDP, not DeepSpeed/FSDP")
+
+        target = unwrap_model(self.model if model is None else model)
+        components = {
+            name
+            for name in ("llm", "vision_tower", "mm_projector", "action_head", "history_mamba", "history_projector")
+            if getattr(target, name, None) is not None
+        }
+        checkpoint = os.path.realpath(os.path.expanduser(resume_from_checkpoint))
+        expected = validate_split_checkpoint(checkpoint, self.args.world_size, components)
+        missing_modules = expected - components
+        if missing_modules:
+            raise ValueError(f"The current model is missing checkpoint components: {sorted(missing_modules)}")
+        preloaded = getattr(target, "_preloaded_checkpoint_path", None)
+        if preloaded is None or os.path.realpath(os.path.expanduser(preloaded)) != checkpoint:
+            raise ValueError(
+                f"Split checkpoint {checkpoint} must be loaded by the model constructor before resuming. "
+                "Start through llava/train/train_mem.py with the matching OUTPUT_DIR. "
+                f"The current model was preloaded from {preloaded!r}."
+            )
+        # Consume the constructor's provenance marker. A second train() call
+        # must not reuse stale weights while restoring a different training state.
+        delattr(target, "_preloaded_checkpoint_path")
+        self._resuming_split_checkpoint = True
+        logger.info(f"Using model components already loaded from {checkpoint}")
+        if self.is_world_process_zero():
+            print(
+                f"Resuming split NaVILA checkpoint: {checkpoint}; model weights already loaded. "
+                "Trainer will restore optimizer, scheduler, global step and RNG state.",
+                flush=True,
+            )
+        # Only skip the redundant model load. The parent's train()/inner loop
+        # still restore TrainerState, optimizer, scheduler, RNG and data position.
+
+    def _inner_training_loop(
+        self, batch_size=None, args=None, resume_from_checkpoint=None, trial=None, ignore_keys_for_eval=None
+    ):
+        if self._resuming_split_checkpoint and not self.args.auto_find_batch_size:
+            # Trainer.train() reads the old microbatch from TrainerState after
+            # _load_from_checkpoint(). Honor this run's explicit CLI instead.
+            requested = self.args.train_batch_size
+            if batch_size != requested:
+                logger.warning(f"Resuming with requested per-process batch {requested}, not saved batch {batch_size}")
+            batch_size = requested
+        return super()._inner_training_loop(
+            batch_size=batch_size,
+            args=args,
+            resume_from_checkpoint=resume_from_checkpoint,
+            trial=trial,
+            ignore_keys_for_eval=ignore_keys_for_eval,
+        )
+
+    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
+        checking = getattr(self.args, "fail_on_nonfinite", False)
+        if checking:
+            self._numerical_checks.clear()
+            check_named_tensors(
+                ((name, inputs[name]) for name in ("images", "history_images") if torch.is_tensor(inputs.get(name))),
+                self.args.device,
+                f"input preparation at step {self.state.global_step}",
+            )
+        loss, outputs = super().compute_loss(model, inputs, return_outputs=True, **kwargs)
+        if checking:
+            self._numerical_checks["loss"] = torch.isfinite(loss.detach()).all()
+            logits = outputs.get("logits") if isinstance(outputs, dict) else getattr(outputs, "logits", None)
+            if torch.is_tensor(logits):
+                self._numerical_checks["logits"] = torch.isfinite(logits.detach()).all()
+            require_finite(self._numerical_checks, loss.device, f"forward at step {self.state.global_step}")
+        return (loss, outputs) if return_outputs else loss
+
+    def training_step(self, model, inputs, *args, **kwargs):
+        loss = super().training_step(model, inputs, *args, **kwargs)
+        if getattr(self.args, "fail_on_nonfinite", False) and not self.is_deepspeed_enabled:
+            # This runs before Trainer clips gradients or calls optimizer.step,
+            # including accumulation microsteps with finite loss but bad grads.
+            self._last_grad_norm = check_gradient_norm(model, self.args.device, self.state.global_step)
+        return loss
+
     def _get_train_sampler(self) -> Optional[torch.utils.data.Sampler]:
         if isinstance(self.train_dataset, IterableDataset):
             return None
@@ -664,8 +811,7 @@ class LLaVATrainer(Trainer):
         opt_model = self.model
 
         if self.optimizer is None:
-            decay_parameters = get_parameter_names(opt_model, ALL_LAYERNORM_LAYERS)
-            decay_parameters = [name for name in decay_parameters if "bias" not in name]
+            decay_parameters = get_decay_parameter_names(opt_model)
             if self.args.mm_projector_lr is not None:
                 projector_parameters = [name for name, _ in opt_model.named_parameters() if "mm_projector" in name]
                 optimizer_grouped_parameters = [
@@ -748,7 +894,24 @@ class LLaVATrainer(Trainer):
 
         return self.optimizer
 
-    def save_model(self, output_dir: Optional[str], _internal_call: bool):
+    def save_model(self, output_dir: Optional[str] = None, _internal_call: bool = False):
+        output_dir = output_dir or self.args.output_dir
+        record_memory("before_model_save", global_step=self.state.global_step, output_dir=str(output_dir))
+        completed = False
+        try:
+            result = self._save_model_impl(output_dir, _internal_call)
+            completed = True
+            return result
+        finally:
+            record_memory(
+                "after_model_save", global_step=self.state.global_step, output_dir=str(output_dir), completed=completed
+            )
+
+    def _save_model_impl(self, output_dir, _internal_call):
+        if getattr(self.model.config, "openfly_training_mode", None) == "lora":
+            if self.args.should_save:
+                save_openfly_lora(unwrap_model(self.model), output_dir, self.tokenizer)
+            return
         ## save tuned model separately
         if self.is_deepspeed_enabled:
             state_dict = self.accelerator.get_state_dict(self.deepspeed)
@@ -777,6 +940,8 @@ class LLaVATrainer(Trainer):
             logs (`Dict[str, float]`):
                 The values to log.
         """
+        if "loss" in logs and self._last_grad_norm is not None:
+            logs["grad_norm"] = self._last_grad_norm.item()
         if self.state.epoch is not None:
             logs["epoch"] = round(self.state.epoch, 2)
         if self.args.include_num_input_tokens_seen:
