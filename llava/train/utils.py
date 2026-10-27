@@ -91,8 +91,11 @@ def prepare_config_for_training(
     if getattr(config, "mm_projector_cfg", None) is None:
         config.mm_projector_cfg = model_args.mm_projector
     # set default dtype
-    config.model_dtype = torch.bfloat16 if training_args.bf16 else torch.float16
+    config.model_dtype = torch.bfloat16 if training_args.bf16 else (
+        torch.float16 if training_args.fp16 else torch.float32
+    )
     config.model_dtype = config.model_dtype.__str__()
+    config.trainable_params_fp32 = training_args.trainable_params_fp32
     # set tuning modules
     config.tune_language_model = training_args.tune_language_model
     config.tune_vision_tower = training_args.tune_vision_tower
@@ -104,7 +107,10 @@ def prepare_config_for_training(
     config.tune_action_head = training_args.tune_action_head
     config.enable_history_mamba = model_args.enable_history_mamba
     config.history_num_frames = data_args.history_num_frames
-    config.enable_igks = data_args.enable_igks
+    igks_mode = getattr(data_args, "igks_mode", None)
+    config.enable_igks = (
+        igks_mode != "disabled" if igks_mode is not None else data_args.enable_igks
+    )
     config.igks_threshold_scale = data_args.igks_threshold_scale
     config.igks_redundancy_threshold = data_args.igks_redundancy_threshold
     config.tune_history_mamba = training_args.tune_history_mamba

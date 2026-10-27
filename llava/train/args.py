@@ -39,9 +39,13 @@ class DataArguments:
     history_num_frames: int = 4
     fps: float = 0.0  # 0.0 means we do not use fps at all. Always sample the same number of frames.
 
-    # Instruction-guided keyframe selection.  Training applies the selector
-    # independently to the complete history carried by each sample.
+    # Instruction-guided keyframe selection. RLDS supports online selection,
+    # precomputed per-transition indices, and a disabled baseline.
     enable_igks: bool = False
+    # RLDS action training can select keyframes online, use an offline index
+    # cache, or bypass IGKS. None preserves the legacy enable_igks behavior.
+    igks_mode: Optional[str] = None
+    igks_keyframe_cache: Optional[str] = None
     igks_threshold_scale: float = 0.5
     igks_redundancy_threshold: float = 0.9
     igks_device: str = "cpu"
@@ -96,6 +100,12 @@ class TrainingArguments(transformers.TrainingArguments):
     tune_history_mamba: bool = field(default=True)
     tune_history_projector: bool = field(default=True)
     model_dtype: str = field(default="torch.bfloat16")
+    trainable_params_fp32: bool = field(
+        default=True, metadata={"help": "Store trainable parameters in FP32; AMP still controls compute precision."}
+    )
+    fail_on_nonfinite: bool = field(
+        default=True, metadata={"help": "Abort on non-finite forward values, gradients, or updated parameters."}
+    )
     model_max_length: int = field(
         default=512,
         metadata={"help": "Maximum sequence length. Sequences will be right padded (and possibly truncated)."},
@@ -119,6 +129,7 @@ class TrainingArguments(transformers.TrainingArguments):
     lora_bias: str = "none"
     lora_llm: bool = False
     lora_vt: bool = False
+    lora_target_modules: str = "q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj"
     dpo: bool = False
     longvila_sampler: bool = False
     dpo_beta: float = field(default=0.1)

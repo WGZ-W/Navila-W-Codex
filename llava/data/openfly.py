@@ -10,9 +10,13 @@ from PIL import Image
 from torch.utils.data import Dataset, IterableDataset, get_worker_info
 
 from llava.constants import IGNORE_INDEX
+from llava.data.rlds_pipeline import RLDSPipelineConfig
+from llava.memory import payload_bytes, record_memory
 from llava.igks import IGKSConfig, IGKSSelector
+from llava.igks.cache import build_cache_metadata, load_index_cache
 from llava.mm_utils import process_images
 from llava.model.action_head import action_vector_to_id, format_openfly_action_prompt
+from llava.utils.logging import logger
 from llava.utils.media import extract_media
 from llava.utils.tokenizer import tokenize_conversation
 
@@ -36,20 +40,66 @@ class OpenFlyRLDSActionDataset(IterableDataset):
         super().__init__()
         self.tokenizer = tokenizer
         self.data_args = data_args
+        self.pipeline_config = RLDSPipelineConfig.from_env()
         self.num_video_frames = int(getattr(data_args, "history_num_frames", 4))
         if self.num_video_frames <= 0:
             raise ValueError("num_video_frames must be positive")
 
         self.data_root, self.version_dir = self._resolve_data_root(data_path)
-        self.num_samples = self._read_num_transitions(self.version_dir)
+        self.num_samples, self.num_episodes = self._read_sample_counts(self.version_dir)
+        requested_mode = getattr(data_args, "igks_mode", None)
+        if requested_mode is None:
+            requested_mode = "online" if bool(getattr(data_args, "enable_igks", False)) else "disabled"
+        if requested_mode not in {"online", "offline", "disabled"}:
+            raise ValueError("igks_mode must be one of: online, offline, disabled")
+        self.igks_mode = requested_mode
+        self.enable_igks = self.igks_mode != "disabled"
+        self.keyframe_indices = None
+        cache_path = getattr(data_args, "igks_keyframe_cache", None)
+        if self.igks_mode == "offline":
+            if not cache_path:
+                raise ValueError("igks_mode=offline requires --igks_keyframe_cache")
+            expected_metadata = build_cache_metadata(data_args, self.version_dir, split="train")
+            record_memory("before_igks_index_cache")
+            self.keyframe_indices = load_index_cache(cache_path, expected_metadata)
+            if len(self.keyframe_indices) != self.num_samples:
+                raise ValueError(
+                    f"Offline IGKS cache contains {len(self.keyframe_indices)} raw steps, "
+                    f"but the RLDS train split requires {self.num_samples} raw steps "
+                    f"including the first step and terminal STOP of each episode"
+                )
+            self._validate_cache_episode_coverage()
+            record_memory("after_igks_index_cache", cache_records=len(self.keyframe_indices))
+        elif cache_path:
+            raise ValueError("--igks_keyframe_cache is only valid when igks_mode=offline")
+        logger.info(
+            "OpenFly RLDS train split: {} raw steps across {} episodes; IGKS mode={}. "
+            "Statistics num_transitions={} excludes the first step of each episode.",
+            self.num_samples,
+            self.num_episodes,
+            self.igks_mode,
+            self.num_samples - self.num_episodes,
+        )
         self.seed = int(getattr(training_args, "seed", 42))
         self.shuffle = bool(getattr(training_args, "do_train", True))
         self.shuffle_buffer_size = int(os.environ.get("OPENFLY_RLDS_SHUFFLE_BUFFER", "10000"))
         if self.shuffle_buffer_size <= 0:
             raise ValueError("OPENFLY_RLDS_SHUFFLE_BUFFER must be positive")
+        try:
+            self.episode_shuffle_buffer_size = int(os.environ.get("OPENFLY_RLDS_EPISODE_SHUFFLE_BUFFER", "32"))
+        except ValueError as error:
+            raise ValueError("OPENFLY_RLDS_EPISODE_SHUFFLE_BUFFER must be a positive integer") from error
+        if self.episode_shuffle_buffer_size <= 0:
+            raise ValueError("OPENFLY_RLDS_EPISODE_SHUFFLE_BUFFER must be a positive integer")
+        logger.info(
+            "OpenFly RLDS shuffle={} buffers per process: episodes={}, steps={}",
+            self.shuffle,
+            self.episode_shuffle_buffer_size,
+            self.shuffle_buffer_size,
+        )
         self._iteration = 0
-        self.enable_igks = bool(getattr(data_args, "enable_igks", False))
         self._igks_selector = None
+        logger.info("OpenFly RLDS bounded pipeline per process: {}", self.pipeline_config)
 
     def _get_igks_selector(self) -> IGKSSelector:
         # Construct lazily so DataLoader workers never pickle loaded auxiliary
@@ -95,15 +145,63 @@ class OpenFlyRLDSActionDataset(IterableDataset):
         return data_root, version_dir
 
     @staticmethod
-    def _read_num_transitions(version_dir: Path) -> int:
+    def _read_sample_counts(version_dir: Path) -> tuple[int, int]:
+        """Count raw steps, matching both the training stream and IGKS caches.
+
+        OpenFly computes dataset_statistics after vln_transform(), which slices
+        every trajectory with [1:]. Its num_transitions therefore omits one
+        first step per episode. This adapter reads untransformed RLDS steps:
+        the first action and the terminal STOP are both supervised samples.
+        """
         statistics_paths = sorted(version_dir.glob("dataset_statistics_*.json"))
         if not statistics_paths:
             raise FileNotFoundError(f"Missing dataset_statistics_*.json under {version_dir}")
         with statistics_paths[-1].open("r", encoding="utf-8") as handle:
-            num_transitions = int(json.load(handle)["num_transitions"])
+            statistics = json.load(handle)
+        num_transitions = int(statistics["num_transitions"])
         if num_transitions <= 0:
             raise ValueError(f"Invalid num_transitions={num_transitions} in {statistics_paths[-1]}")
-        return num_transitions
+        if "num_trajectories" not in statistics:
+            raise ValueError(f"Missing num_trajectories in {statistics_paths[-1]}; cannot count raw RLDS steps")
+        num_episodes = int(statistics["num_trajectories"])
+        if num_episodes <= 0:
+            raise ValueError(f"Invalid num_trajectories={num_episodes} in {statistics_paths[-1]}")
+
+        with (version_dir / "dataset_info.json").open("r", encoding="utf-8") as handle:
+            splits = json.load(handle).get("splits", [])
+        train_splits = [split for split in splits if split.get("name") == "train"]
+        if len(train_splits) != 1 or not train_splits[0].get("shardLengths"):
+            raise ValueError(f"Missing train split shardLengths in {version_dir / 'dataset_info.json'}")
+        split_episodes = sum(int(length) for length in train_splits[0]["shardLengths"])
+        if split_episodes != num_episodes:
+            raise ValueError(
+                f"RLDS statistics contain {num_episodes} trajectories, but the TFDS train split "
+                f"contains {split_episodes}; cannot use these statistics to count training samples"
+            )
+        return num_transitions + num_episodes, num_episodes
+
+    def _validate_cache_episode_coverage(self) -> None:
+        """Require one contiguous, zero-based sequence of cache keys per episode."""
+        episode_counts: Dict[str, int] = {}
+        episode_max_steps: Dict[str, int] = {}
+        for episode_id, step_index in self.keyframe_indices:
+            if step_index < 0:
+                raise ValueError(f"Negative offline IGKS step index for episode={episode_id}: {step_index}")
+            episode_counts[episode_id] = episode_counts.get(episode_id, 0) + 1
+            episode_max_steps[episode_id] = max(episode_max_steps.get(episode_id, -1), step_index)
+        if len(episode_counts) != self.num_episodes:
+            raise ValueError(
+                f"Offline IGKS cache covers {len(episode_counts)} episodes, "
+                f"but the RLDS train split contains {self.num_episodes}"
+            )
+        # load_index_cache already rejects duplicate keys, so count=max+1
+        # proves the non-negative indices cover every step starting at zero.
+        for episode_id, count in episode_counts.items():
+            if count != episode_max_steps[episode_id] + 1:
+                raise ValueError(
+                    f"Offline IGKS cache steps for episode={episode_id} must be contiguous from zero; "
+                    "keep the original RLDS step_index, including first and terminal steps"
+                )
 
     @staticmethod
     def _decode_instruction(value) -> str:
@@ -113,15 +211,34 @@ class OpenFlyRLDSActionDataset(IterableDataset):
             raise ValueError("Every vln_history step must contain a non-empty language_instruction")
         return value.strip()
 
-    def _history_images(self, step, instruction: str) -> tuple[List[Image.Image], List[bool]]:
+    def _history_images(
+        self, step, instruction: str, episode_id: str, step_index: int
+    ) -> tuple[List[Image.Image], List[bool]]:
         try:
             history = step["observation"]["history_images"]
         except KeyError as error:
             raise ValueError("A vln_history step is missing observation.history_images") from error
         if getattr(history, "ndim", None) != 4 or history.shape[-1] != 3:
             raise ValueError(f"Expected history_images shaped [T,H,W,3], got {getattr(history, 'shape', None)}")
+        if self.igks_mode == "offline":
+            key = (str(episode_id), int(step_index))
+            try:
+                record = self.keyframe_indices[key]
+            except KeyError as error:
+                raise KeyError(f"Missing offline IGKS indices for episode={key[0]}, step={key[1]}") from error
+            if record["history_length"] != len(history):
+                raise ValueError(
+                    f"Cached history length mismatch for episode={key[0]}, step={key[1]}: "
+                    f"cache={record['history_length']}, RLDS={len(history)}"
+                )
+            indices = record["selected_indices"]
+            if indices != sorted(indices):
+                raise ValueError(f"Offline IGKS indices are not chronological for episode={key[0]}, step={key[1]}")
+            selected = [Image.fromarray(history[index]).convert("RGB") for index in indices]
+            return selected, record["valid_mask"]
+
         history_images = [Image.fromarray(frame).convert("RGB") for frame in history]
-        if self.enable_igks:
+        if self.igks_mode == "online":
             selected, mask, _, _ = self._get_igks_selector().select(instruction, history_images)
             return selected, mask
         if not history_images:
@@ -148,10 +265,10 @@ class OpenFlyRLDSActionDataset(IterableDataset):
             return output
         return _empty_history_pixels(self.data_args.image_processor, self.num_video_frames)
 
-    def _transform_step(self, step) -> Dict[str, torch.Tensor]:
+    def _transform_step(self, step, episode_id, step_index) -> Dict[str, torch.Tensor]:
         instruction = self._decode_instruction(step["language_instruction"])
         action_id = action_vector_to_id(step["action"])
-        history_images, history_mask = self._history_images(step, instruction)
+        history_images, history_mask = self._history_images(step, instruction, str(int(episode_id)), int(step_index))
         current = Image.fromarray(step["observation"]["image_1"]).convert("RGB")
         conversation = [
             {
@@ -171,7 +288,8 @@ class OpenFlyRLDSActionDataset(IterableDataset):
             "action_labels": torch.tensor(action_id, dtype=torch.long),
         }
 
-    def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
+    def _iter_raw_steps(self):
+        """Keep original episode/step IDs; bound queues before preprocessing."""
         try:
             import tensorflow as tf
             import tensorflow_datasets as tfds
@@ -190,7 +308,8 @@ class OpenFlyRLDSActionDataset(IterableDataset):
 
         iteration_seed = self.seed + self._iteration
         self._iteration += 1
-        read_config = tfds.ReadConfig(shuffle_seed=iteration_seed)
+        record_memory("before_tfds_pipeline")
+        read_config = self.pipeline_config.read_config(tf, tfds, iteration_seed)
         builder = tfds.builder(self.DATASET_NAME, data_dir=str(self.data_root))
         episodes = builder.as_dataset(split="train", shuffle_files=self.shuffle, read_config=read_config)
 
@@ -198,12 +317,18 @@ class OpenFlyRLDSActionDataset(IterableDataset):
         if worker is not None:
             episodes = episodes.shard(num_shards=worker.num_workers, index=worker.id)
         if self.shuffle:
-            episodes = episodes.shuffle(1024, seed=iteration_seed, reshuffle_each_iteration=True)
+            episodes = episodes.shuffle(
+                self.episode_shuffle_buffer_size, seed=iteration_seed, reshuffle_each_iteration=True
+            )
 
         steps = episodes.interleave(
-            lambda episode: episode["steps"],
-            cycle_length=16,
-            num_parallel_calls=tf.data.AUTOTUNE,
+            lambda episode: episode["steps"].enumerate().map(
+                lambda step_index, step: (
+                    episode["episode_metadata"]["episode_id"], step_index, step
+                )
+            ),
+            cycle_length=self.pipeline_config.cycle_length,
+            num_parallel_calls=self.pipeline_config.parallel_calls,
             deterministic=not self.shuffle,
         )
         if self.shuffle:
@@ -212,9 +337,23 @@ class OpenFlyRLDSActionDataset(IterableDataset):
                 seed=iteration_seed,
                 reshuffle_each_iteration=True,
             )
-        steps = steps.prefetch(2)
-        for step in tfds.as_numpy(steps):
-            yield self._transform_step(step)
+        steps = steps.with_options(self.pipeline_config.options(tf))
+        if self.pipeline_config.prefetch:
+            steps = steps.prefetch(self.pipeline_config.prefetch)
+        record_memory("after_tfds_pipeline")
+        yield from tfds.as_numpy(steps)
+
+    def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
+        for index, (episode_id, step_index, step) in enumerate(self._iter_raw_steps()):
+            sampling = index == 0 or (index + 1) % 1000 == 0
+            if sampling:
+                record_memory("rlds_before_transform", raw_samples=index + 1, raw_payload_bytes=payload_bytes(step))
+            sample = self._transform_step(step, episode_id, step_index)
+            if sampling:
+                record_memory(
+                    "rlds_after_transform", raw_samples=index + 1, transformed_payload_bytes=payload_bytes(sample)
+                )
+            yield sample
 
     def __len__(self) -> int:
         return self.num_samples
@@ -242,7 +381,16 @@ class OpenFlyActionDataset(Dataset):
         if self.num_video_frames <= 0:
             raise ValueError("num_video_frames must be positive")
         self.history_capacity = self.num_video_frames - 1
-        self.enable_igks = bool(getattr(data_args, "enable_igks", False))
+        requested_mode = getattr(data_args, "igks_mode", None)
+        if requested_mode == "offline":
+            raise ValueError("Offline IGKS index caches are currently supported only for the vln_history RLDS dataset")
+        if requested_mode not in {None, "online", "disabled"}:
+            raise ValueError("igks_mode must be one of: online, offline, disabled")
+        self.enable_igks = (
+            requested_mode == "online"
+            if requested_mode is not None
+            else bool(getattr(data_args, "enable_igks", False))
+        )
         self._igks_selector = None
 
         with open(data_path, "r", encoding="utf-8") as handle:
