@@ -3,6 +3,8 @@
 from .completion_classifier import (
     CompletionClassifierConfig,
     CompletionDecision,
+    DillmMFDConfig,
+    DillmStyleMFDClassifier,
     LearnedCompletionController,
     SubgoalCompletionClassifier,
 )
@@ -13,6 +15,8 @@ __all__ = [
     "CompletionClassifierConfig",
     "CompletionDecision",
     "Decomposition",
+    "DillmMFDConfig",
+    "DillmStyleMFDClassifier",
     "LearnedCompletionController",
     "Subgoal",
     "SubgoalCompletionClassifier",

@@ -27,6 +27,8 @@ if str(REPOSITORY_ROOT) not in sys.path:
 from llava.navigation.completion_classifier import (
     CompletionClassifierConfig,
     CompletionFeatureTracker,
+    DillmMFDConfig,
+    DillmStyleMFDClassifier,
     FEATURE_NAMES,
     SubgoalCompletionClassifier,
 )
@@ -134,6 +136,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--metrics-output", type=Path)
+    parser.add_argument("--model", choices=("temporal_gru", "dillm_mfd"), default="temporal_gru")
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=128)
@@ -143,6 +147,8 @@ def main() -> None:
     parser.add_argument("--validation-fraction", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    if args.metrics_output is None:
+        args.metrics_output = args.output.with_suffix(".metrics.json")
     if args.epochs <= 0 or args.batch_size <= 0 or args.max_sequence_length <= 0:
         parser.error("epochs, batch-size, and max-sequence-length must be positive")
     if not 0 < args.validation_fraction < 1:
@@ -161,7 +167,10 @@ def main() -> None:
     )
 
     device = torch.device(args.device)
-    model = SubgoalCompletionClassifier(CompletionClassifierConfig()).to(device)
+    if args.model == "dillm_mfd":
+        model = DillmStyleMFDClassifier(DillmMFDConfig()).to(device)
+    else:
+        model = SubgoalCompletionClassifier(CompletionClassifierConfig()).to(device)
     positive_count = sum(label for _, _, label in train_samples)
     negative_count = len(train_samples) - positive_count
     if positive_count == 0:
@@ -172,6 +181,8 @@ def main() -> None:
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)
 
     best_loss = float("inf")
+    best_epoch = None
+    metric_history = []
     for epoch in range(1, args.epochs + 1):
         model.train()
         running_loss = count = 0
@@ -186,15 +197,54 @@ def main() -> None:
             running_loss += float(loss.item()) * len(labels)
             count += len(labels)
         validation_loss, validation_accuracy = evaluate(model, validation_loader, criterion, device)
+        train_loss = running_loss / count
         print(
-            f"epoch={epoch} train_loss={running_loss / count:.6f} "
+            f"epoch={epoch} train_loss={train_loss:.6f} "
             f"validation_loss={validation_loss:.6f} validation_accuracy={validation_accuracy:.4f}"
         )
         if validation_loss < best_loss:
             best_loss = validation_loss
+            best_epoch = epoch
             model.save_checkpoint(args.output)
 
+        metric_history.append(
+            {
+                "epoch": epoch,
+                "train_loss": train_loss,
+                "validation_loss": validation_loss,
+                "validation_accuracy": validation_accuracy,
+            }
+        )
+        args.metrics_output.parent.mkdir(parents=True, exist_ok=True)
+        args.metrics_output.write_text(
+            json.dumps(
+                {
+                    "data": str(args.data),
+                    "checkpoint": str(args.output),
+                    "train_samples": len(train_samples),
+                    "validation_samples": len(validation_samples),
+                    "configuration": {
+                        "model": args.model,
+                        "epochs": args.epochs,
+                        "batch_size": args.batch_size,
+                        "learning_rate": args.learning_rate,
+                        "weight_decay": args.weight_decay,
+                        "max_sequence_length": args.max_sequence_length,
+                        "validation_fraction": args.validation_fraction,
+                        "seed": args.seed,
+                    },
+                    "best_epoch": best_epoch,
+                    "best_validation_loss": best_loss,
+                    "epochs": metric_history,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
     print(f"saved best checkpoint to {args.output} (validation_loss={best_loss:.6f})")
+    print(f"saved training metrics to {args.metrics_output}")
 
 
 if __name__ == "__main__":

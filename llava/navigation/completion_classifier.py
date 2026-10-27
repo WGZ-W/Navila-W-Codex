@@ -84,7 +84,12 @@ class SubgoalCompletionClassifier(nn.Module):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
-            {"format_version": 1, "config": asdict(self.config), "state_dict": self.state_dict()},
+            {
+                "format_version": 1,
+                "model_type": "temporal_gru",
+                "config": asdict(self.config),
+                "state_dict": self.state_dict(),
+            },
             path,
         )
 
@@ -94,6 +99,105 @@ class SubgoalCompletionClassifier(nn.Module):
         if checkpoint.get("format_version") != 1:
             raise ValueError("unsupported completion-classifier checkpoint format")
         model = cls(CompletionClassifierConfig(**checkpoint["config"]))
+        model.load_state_dict(checkpoint["state_dict"])
+        return model.to(device).eval()
+
+
+@dataclass(frozen=True)
+class DillmMFDConfig:
+    """OpenFly feature dimensions for a DILLM-style single-step MFD."""
+
+    num_actions: int = 10
+    action_embedding_dim: int = 16
+    hidden_size: int = 64
+    dropout: float = 0.0
+
+
+class DillmStyleMFDClassifier(nn.Module):
+    """Single-observation MLP adapted from DILLM's published MFD.
+
+    OpenFly does not expose DILLM's 36-view scene/object distributions. This
+    adaptation fuses the same eight causal scalar alignment/progress features
+    and action embedding used by the temporal baseline, without recurrent
+    state, and retains DILLM's Linear -> ReLU -> Linear structure.
+    """
+
+    def __init__(self, config: DillmMFDConfig | None = None) -> None:
+        super().__init__()
+        self.config = config or DillmMFDConfig()
+        self.action_embedding = nn.Embedding(
+            self.config.num_actions + 1, self.config.action_embedding_dim
+        )
+        input_size = len(FEATURE_NAMES) + self.config.action_embedding_dim
+        self.discriminator = nn.Sequential(
+            nn.Linear(input_size, self.config.hidden_size),
+            nn.ReLU(),
+            nn.Dropout(self.config.dropout),
+            nn.Linear(self.config.hidden_size, 1),
+        )
+
+    def forward(
+        self,
+        numeric_features: torch.Tensor,
+        actions: torch.Tensor,
+        lengths: Optional[torch.Tensor] = None,
+        hidden: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, None]:
+        if hidden is not None:
+            raise ValueError("DILLM-style MFD has no recurrent hidden state")
+        if numeric_features.ndim == 2:
+            numeric_features = numeric_features.unsqueeze(1)
+        if numeric_features.ndim != 3 or numeric_features.shape[-1] != len(FEATURE_NAMES):
+            raise ValueError(f"numeric_features must have shape [B,T,{len(FEATURE_NAMES)}]")
+        if actions.ndim == 1:
+            actions = actions.unsqueeze(1)
+        if actions.shape != numeric_features.shape[:2]:
+            raise ValueError("actions must have shape [B,T]")
+
+        if lengths is None:
+            last_indices = torch.full(
+                (numeric_features.shape[0],),
+                numeric_features.shape[1] - 1,
+                dtype=torch.long,
+                device=numeric_features.device,
+            )
+        else:
+            last_indices = lengths.to(numeric_features.device, dtype=torch.long) - 1
+            if last_indices.shape != (numeric_features.shape[0],) or (last_indices < 0).any():
+                raise ValueError("lengths must provide one positive sequence length per sample")
+
+        batch_indices = torch.arange(numeric_features.shape[0], device=numeric_features.device)
+        current_features = numeric_features[batch_indices, last_indices]
+        current_actions = actions.to(numeric_features.device)[batch_indices, last_indices].long()
+        fused_features = torch.cat(
+            (current_features, self.action_embedding(current_actions)), dim=-1
+        )
+        logits = self.discriminator(fused_features).squeeze(-1)
+        return logits, None
+
+    def save_checkpoint(self, path: str | Path) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "format_version": 1,
+                "model_type": "dillm_style_mfd_openfly",
+                "config": asdict(self.config),
+                "state_dict": self.state_dict(),
+            },
+            path,
+        )
+
+    @classmethod
+    def load_checkpoint(
+        cls, path: str | Path, device: str | torch.device = "cpu"
+    ) -> "DillmStyleMFDClassifier":
+        checkpoint = torch.load(Path(path), map_location=device)
+        if checkpoint.get("format_version") != 1:
+            raise ValueError("unsupported DILLM-style MFD checkpoint format")
+        if checkpoint.get("model_type") != "dillm_style_mfd_openfly":
+            raise ValueError("checkpoint is not a DILLM-style OpenFly MFD model")
+        model = cls(DillmMFDConfig(**checkpoint["config"]))
         model.load_state_dict(checkpoint["state_dict"])
         return model.to(device).eval()
 
