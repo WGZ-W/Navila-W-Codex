@@ -1,4 +1,5 @@
 import sys
+import atexit
 from pathlib import Path
 
 # Allow this script to load the NaVILA action classifier from the repository
@@ -13,6 +14,7 @@ import numpy as np
 import io
 import time
 import math
+import traceback
 import subprocess, threading
 import airsim
 from common import *
@@ -29,6 +31,7 @@ from extern.hf.modeling_prismatic import OpenVLAForActionPrediction
 from extern.hf.processing_prismatic import PrismaticImageProcessor, PrismaticProcessor
 from llava.igks import IGKSConfig, IGKSSelector
 from llava.navigation import (
+    DillmStyleMFDClassifier,
     LearnedCompletionController,
     SubgoalCompletionClassifier,
     build_subgoal_instruction,
@@ -65,7 +68,7 @@ class AirsimBridge:
         self.spl = []
         self.success = []
         self.traj_len = 0
-        self.pass_len = 1e-3
+        self.pass_len = 0.0
         self.osr = []
 
     def _init_airsim_sim(self):
@@ -166,7 +169,7 @@ class UEBridge:
         self.spl = []
         self.success = []
         self.traj_len = 0
-        self.pass_len = 1e-3
+        self.pass_len = 0.0
         self.osr = []
 
     def print_info(self):
@@ -226,8 +229,7 @@ class UEBridge:
         if self._client.connect():
             print('UnrealCV connected successfully')
         else:
-            print('UnrealCV is not connected')
-            exit()
+            raise ConnectionError('UnrealCV is not connected')
 
     def set_camera_pose(self, x, y, z, pitch, yaw, roll):
         '''Set camera position'''
@@ -289,7 +291,7 @@ class GSBridge:
         self.spl = []
         self.success = []
         self.traj_len = 0
-        self.pass_len = 1e-3
+        self.pass_len = 0.0
         self.osr = []
 
     def print_info(self):
@@ -508,6 +510,21 @@ def calculate_distance(point1, point2):
                      (point2[2] - point1[2])**2)
 
 
+def calculate_path_length(positions):
+    """Sum consecutive 3D segments in a reference or predicted trajectory."""
+    return sum(calculate_distance(start, end) for start, end in zip(positions, positions[1:]))
+
+
+def calculate_spl(success, shortest_path_length, traveled_path_length):
+    """Compute Success weighted by Path Length (SPL) for one episode."""
+    if not success:
+        return 0.0
+    denominator = max(float(shortest_path_length), float(traveled_path_length))
+    if denominator <= 1e-8:
+        return 1.0
+    return min(1.0, float(shortest_path_length) / denominator)
+
+
 def load_episode_decomposition(decomposition_root, episode_id, instruction):
     if not decomposition_root:
         return None
@@ -558,14 +575,103 @@ def getPoseAfterMakeAction(new_pose, action):
     return [x, y, z, yaw]
 
 def main():
-    eval_info = os.environ.get("OPENFLY_EVAL_INFO", "configs/eval_test.json")
+    eval_info = os.environ.get("OPENFLY_EVAL_INFO", "configs/eval.json")
+
+    eval_run_id = os.environ.get("OPENFLY_EVAL_RUN_ID", time.strftime("%Y%m%d-%H%M%S"))
+    eval_log_dir = Path(
+        os.environ.get("OPENFLY_EVAL_LOG_DIR", REPOSITORY_ROOT / "logs" / "eval")
+    )
+    results_path = Path(
+        os.environ.get(
+            "OPENFLY_EVAL_RESULTS_PATH", eval_log_dir / f"eval-{eval_run_id}.samples.jsonl"
+        )
+    )
+    summary_path = Path(
+        os.environ.get(
+            "OPENFLY_EVAL_SUMMARY_PATH", eval_log_dir / f"eval-{eval_run_id}.summary.json"
+        )
+    )
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    results_path.write_text("", encoding="utf-8")
+    evaluation_started_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    print(f"Per-sample evaluation results: {results_path}")
+    print(f"Evaluation summary: {summary_path}")
 
     f = open(eval_info, 'r')
     all_eval_info = json.loads(f.read())
     f.close()
+
+    navila_model_path = os.environ.get("NAVILA_MODEL_PATH")
+    sample_results = []
+    evaluation_state = {"attempted_samples": 0, "finalized": False}
+
+    def finalize_evaluation():
+        """Persist and print aggregate metrics, including on abnormal exits."""
+        if evaluation_state["finalized"]:
+            return
+        evaluation_state["finalized"] = True
+
+        evaluated_samples = len(sample_results)
+        metric_denominator = evaluated_samples if evaluated_samples > 0 else 1
+        success_rate = sum(result["success"] for result in sample_results) / metric_denominator
+        oracle_success_rate = (
+            sum(result["oracle_success"] for result in sample_results) / metric_denominator
+        )
+        stop_rate = sum(result["stopped"] for result in sample_results) / metric_denominator
+        mean_navigation_error = (
+            sum(result["navigation_error"] for result in sample_results) / metric_denominator
+        )
+        mean_spl = sum(result["spl"] for result in sample_results) / metric_denominator
+        expected_samples = len(all_eval_info)
+        is_complete = evaluated_samples == expected_samples
+
+        summary = {
+            "run_id": eval_run_id,
+            "status": "complete" if is_complete else "partial",
+            "started_at": evaluation_started_at,
+            "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "evaluation_config": str(eval_info),
+            "model_path": navila_model_path,
+            "completion_method": os.environ.get("SUBGOAL_COMPLETION_METHOD", "temporal_gru"),
+            "expected_samples": expected_samples,
+            "attempted_samples": evaluation_state["attempted_samples"],
+            "evaluated_samples": evaluated_samples,
+            "successful_samples": sum(result["success"] for result in sample_results),
+            "image_error_samples": sum(result["image_error"] for result in sample_results),
+            "success_rate": success_rate,
+            "oracle_success_rate": oracle_success_rate,
+            "stop_rate": stop_rate,
+            "mean_navigation_error": mean_navigation_error,
+            "mean_spl": mean_spl,
+            "per_sample_results": str(results_path),
+        }
+
+        print("\nFinal evaluation metrics", flush=True)
+        print(
+            f"Status: {summary['status']} "
+            f"({evaluated_samples}/{expected_samples} samples evaluated)",
+            flush=True,
+        )
+        print(f"SR: {success_rate:.4f}", flush=True)
+        print(f"OSR: {oracle_success_rate:.4f}", flush=True)
+        print(f"NE: {mean_navigation_error:.4f}", flush=True)
+        print(f"SPL: {mean_spl:.4f}", flush=True)
+        print(f"Stop Rate: {stop_rate:.4f}", flush=True)
+
+        try:
+            summary_path.write_text(
+                json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            print(f"Saved per-sample results to {results_path}", flush=True)
+            print(f"Saved evaluation summary to {summary_path}", flush=True)
+        except Exception:
+            print(f"Failed to save evaluation summary to {summary_path}", file=sys.stderr, flush=True)
+            traceback.print_exc()
+
+    atexit.register(finalize_evaluation)
     
     # Load model
-    navila_model_path = os.environ.get("NAVILA_MODEL_PATH")
     if navila_model_path:
         from llava.model.builder import load_pretrained_model
 
@@ -637,6 +743,7 @@ def main():
     completion_controller = None
     subgoal_scorer = None
     completion_checkpoint = os.environ.get("SUBGOAL_COMPLETION_CHECKPOINT")
+    completion_method = os.environ.get("SUBGOAL_COMPLETION_METHOD", "temporal_gru").lower()
     decomposition_root = os.environ.get("OPENFLY_DECOMPOSITION_ROOT")
     if completion_checkpoint:
         if processor is not None:
@@ -644,9 +751,19 @@ def main():
         if not decomposition_root:
             raise ValueError("Set OPENFLY_DECOMPOSITION_ROOT when using SUBGOAL_COMPLETION_CHECKPOINT")
         completion_device = os.environ.get("SUBGOAL_COMPLETION_DEVICE", "cpu")
-        completion_model = SubgoalCompletionClassifier.load_checkpoint(
-            completion_checkpoint, device=completion_device
-        )
+        if completion_method == "dillm_mfd":
+            completion_model = DillmStyleMFDClassifier.load_checkpoint(
+                completion_checkpoint, device=completion_device
+            )
+        elif completion_method == "temporal_gru":
+            completion_model = SubgoalCompletionClassifier.load_checkpoint(
+                completion_checkpoint, device=completion_device
+            )
+        else:
+            raise ValueError(
+                "SUBGOAL_COMPLETION_METHOD must be 'temporal_gru' or 'dillm_mfd', "
+                f"got {completion_method!r}"
+            )
         completion_controller = LearnedCompletionController(
             completion_model,
             threshold=float(os.environ.get("SUBGOAL_COMPLETION_THRESHOLD", "0.7")),
@@ -662,8 +779,6 @@ def main():
         )
 
     # Test metrics
-    acc = 0
-    stop = 0
     data_num = 0
     MAX_STEP = 100
 
@@ -699,6 +814,7 @@ def main():
         for idx, item in enumerate(eval_info):
             acts = []  # Reset action list
             data_num += 1
+            evaluation_state["attempted_samples"] = data_num
             pos_list = item['pos']
             original_text = item['gpt_instruction']
             text = original_text
@@ -725,6 +841,7 @@ def main():
             
             stop_error = 1
             image_error = False
+            image_error_message = None
             
             # Set camera pose
             pitch = -45.0 if 'high' in item['image_path'] else 0.0
@@ -740,7 +857,7 @@ def main():
             step = 0
             flag_osr = 0
             image_list = []
-            env_bridge.pass_len = 1e-3
+            env_bridge.pass_len = 0.0
             old_pose = new_pose
             
             while step < MAX_STEP:
@@ -844,22 +961,54 @@ def main():
                     step += 1
                 except Exception as e:
                     print(f"Error processing image: {e}")
+                    image_error_message = traceback.format_exc()
+                    print(image_error_message, end="")
                     image_error = True
                     break
 
             dis = calculate_distance(end_position, new_pose)
-            env_bridge.traj_len = calculate_distance(end_position, start_postion)
+            # Each reference position corresponds to one action waypoint in
+            # eval.json. The sum of its segments is the reference path length;
+            # the straight-line start-to-goal distance underestimates routes
+            # with turns and produces inflated SPL values.
+            env_bridge.traj_len = calculate_path_length(pos_list)
             env_bridge.distance_to_goal.append(dis)
-            if dis < 20:
+            is_success = dis < 20
+            if is_success:
                 env_bridge.success.append(1)
-                env_bridge.spl.append(env_bridge.traj_len / env_bridge.pass_len)
-                acc += 1
             else:
                 env_bridge.success.append(0)
-                env_bridge.spl.append(0)
+            sample_spl = calculate_spl(is_success, env_bridge.traj_len, env_bridge.pass_len)
+            env_bridge.spl.append(sample_spl)
             if flag_osr == 0:
                 env_bridge.osr.append(0)
             env_bridge.print_info()
+
+            sample_result = {
+                "eval_id": item["_eval_id"],
+                "episode_id": str(item.get("episode_id", item["_eval_id"])),
+                "environment": env_name,
+                "environment_sample_index": idx,
+                "instruction": original_text,
+                "success": int(dis < 20),
+                "oracle_success": int(flag_osr == 2),
+                "navigation_error": float(dis),
+                "spl": float(sample_spl),
+                "shortest_path_distance": float(env_bridge.traj_len),
+                "reference_path_length": float(env_bridge.traj_len),
+                "executed_path_length": float(env_bridge.pass_len),
+                "stopped": stop_error == 0,
+                "steps": len(acts),
+                "actions": [int(action) for action in acts],
+                "image_error": image_error,
+                "error": image_error_message,
+                "completed_subgoals": completed_subgoals,
+                "final_subgoal_index": subgoal_index if decomposition is not None else None,
+                "hierarchical_finished": hierarchical_finished,
+            }
+            sample_results.append(sample_result)
+            with results_path.open("a", encoding="utf-8") as results_file:
+                results_file.write(json.dumps(sample_result, ensure_ascii=False) + "\n")
 
             if image_error:
                 continue
@@ -877,14 +1026,8 @@ def main():
         import gc
         gc.collect()
     
-    # Final results
-    final_acc = acc / data_num if data_num > 0 else 0
-    final_stop = 1 - stop / data_num if data_num > 0 else 0
-    
-    print(f"\nEvaluation complete!")
-    print(f"Total samples: {data_num}")
-    print(f"Final accuracy: {final_acc:.4f}")
-    print(f"Final stop rate: {final_stop:.4f}")
+    finalize_evaluation()
+    atexit.unregister(finalize_evaluation)
 
 
 if __name__ == '__main__':

@@ -24,6 +24,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, BitsAn
 from llava.constants import DEFAULT_IM_END_TOKEN, DEFAULT_IM_START_TOKEN, DEFAULT_IMAGE_PATCH_TOKEN
 from llava.model import *
 from llava.model.utils import is_mm_model
+from llava.model.openfly_lora import is_openfly_lora, load_openfly_lora, read_openfly_lora
 
 
 def load_pretrained_model(
@@ -58,11 +59,21 @@ def load_pretrained_model(
     if is_mm_model(model_path):
         # Load LLaVA model
         ## TODO @yunhao: mind fixing lora
-        if "lora" in model_name.lower() and model_base is None:
+        if "lora" in model_name.lower() and model_base is None and not is_openfly_lora(model_path):
             warnings.warn(
                 "There is `lora` in model name but no `model_base` is provided. If you are loading a LoRA model, please provide the `model_base` argument. Detailed instruction: https://github.com/haotian-liu/LLaVA#launch-a-model-worker-lora-weights-unmerged."
             )
-        if ("lora" in model_name.lower() or "dora" in model_name.lower()) and model_base is not None:
+        if is_openfly_lora(model_path):
+            metadata = read_openfly_lora(model_path)
+            if model_base is not None and os.path.realpath(model_base) != os.path.realpath(metadata["base_model"]):
+                raise ValueError("model_base differs from the base recorded in the OpenFly LoRA checkpoint")
+            config = AutoConfig.from_pretrained(model_path)
+            config.resume_path = config._name_or_path = metadata["base_model"]
+            prepare_config_for_eval(config, kwargs)
+            model = LlavaLlamaModel(config=config, low_cpu_mem_usage=True, **kwargs)
+            model = load_openfly_lora(model, model_path).merge_and_unload()
+            tokenizer = model.tokenizer
+        elif ("lora" in model_name.lower() or "dora" in model_name.lower()) and model_base is not None:
             lora_cfg_pretrained = AutoConfig.from_pretrained(model_path)
             print(lora_cfg_pretrained)
             print("Loading LLaVA from base model...")
@@ -189,6 +200,15 @@ def load_pretrained_model(
         mm_projector = model.get_mm_projector()
         mm_projector.to(device=device, dtype=torch.float16)
         # mm_projector.to(device=device, dtype=torch.bfloat16)
+        # These OpenFly-specific modules are constructed after the LLM is
+        # dispatched, so ``device_map`` does not move them automatically.
+        # In particular, mamba_ssm uses CUDA-only kernels and fails with the
+        # opaque ``Expected x.is_cuda() to be true`` error when left on CPU.
+        for getter_name in ("get_history_mamba", "get_history_projector", "get_action_head"):
+            getter = getattr(model, getter_name, None)
+            module = getter() if callable(getter) else None
+            if module is not None:
+                module.to(device=device, dtype=torch.float16)
         image_processor = vision_tower.image_processor
 
     if hasattr(model.llm.config, "max_sequence_length"):
