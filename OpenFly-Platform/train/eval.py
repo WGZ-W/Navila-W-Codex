@@ -576,6 +576,9 @@ def getPoseAfterMakeAction(new_pose, action):
 
 def main():
     eval_info = os.environ.get("OPENFLY_EVAL_INFO", "configs/eval.json")
+    stop_on_final_subgoal_entry = os.environ.get("SUBGOAL_STOP_ON_FINAL_ENTRY", "0") == "1"
+    if stop_on_final_subgoal_entry and not os.environ.get("SUBGOAL_COMPLETION_CHECKPOINT"):
+        raise ValueError("SUBGOAL_STOP_ON_FINAL_ENTRY requires SUBGOAL_COMPLETION_CHECKPOINT")
 
     eval_run_id = os.environ.get("OPENFLY_EVAL_RUN_ID", time.strftime("%Y%m%d-%H%M%S"))
     eval_log_dir = Path(
@@ -634,6 +637,8 @@ def main():
             "evaluation_config": str(eval_info),
             "model_path": navila_model_path,
             "completion_method": os.environ.get("SUBGOAL_COMPLETION_METHOD", "temporal_gru"),
+            "stop_on_final_subgoal_entry": stop_on_final_subgoal_entry,
+            "final_subgoal_entry_stops": sum(result["stopped_on_final_subgoal_entry"] for result in sample_results),
             "expected_samples": expected_samples,
             "attempted_samples": evaluation_state["attempted_samples"],
             "evaluated_samples": evaluated_samples,
@@ -822,6 +827,7 @@ def main():
             subgoal_index = 0
             completed_subgoals = []
             hierarchical_finished = False
+            stopped_on_final_subgoal_entry = False
             if completion_controller is not None:
                 decomposition = load_episode_decomposition(
                     decomposition_root,
@@ -861,6 +867,21 @@ def main():
             old_pose = new_pose
             
             while step < MAX_STEP:
+                # Ablation: entering the last subgoal is sufficient to STOP.
+                # This also handles single-subgoal episodes at their initial pose.
+                if (
+                    stop_on_final_subgoal_entry
+                    and decomposition is not None
+                    and subgoal_index == len(decomposition.subgoals) - 1
+                ):
+                    stopped_on_final_subgoal_entry = True
+                    acts.append(0)
+                    stop_error = 0
+                    if calculate_distance(end_position, new_pose) < 20 and flag_osr != 2:
+                        flag_osr = 2
+                        env_bridge.osr.append(1)
+                    print("Forced STOP on final subgoal entry (ablation)")
+                    break
                 try:
                     raw_image = env_bridge.get_camera_data()
                     cv2.imwrite("test/cur_img.jpg", raw_image)
@@ -920,6 +941,12 @@ def main():
                             else:
                                 subgoal_index += 1
                                 completion_controller.reset()
+                                if stop_on_final_subgoal_entry and subgoal_index == len(decomposition.subgoals) - 1:
+                                    # Do not execute the proposed action after the
+                                    # controller has already switched to the final subgoal.
+                                    stopped_on_final_subgoal_entry = True
+                                    model_action = 0
+                                    print("Forced STOP on final subgoal entry (ablation)")
                                 next_instruction = build_subgoal_instruction(
                                     decomposition.subgoals[subgoal_index], completed_subgoals
                                 )
@@ -940,6 +967,7 @@ def main():
                     env_bridge.pass_len += calculate_distance(old_pose, new_pose)
                     dis = calculate_distance(end_position, new_pose)
                     if dis < 20 and flag_osr != 2:
+                    # if dis < 25 and flag_osr != 2:
                         flag_osr = 2
                         env_bridge.osr.append(1)
                     old_pose = new_pose
@@ -950,6 +978,7 @@ def main():
                     should_stop = model_action == 0 and (
                         decomposition is None
                         or hierarchical_finished
+                        or stopped_on_final_subgoal_entry
                         or (
                             subgoal_index == len(decomposition.subgoals) - 1
                             and allow_unconfirmed_stop
@@ -974,6 +1003,7 @@ def main():
             env_bridge.traj_len = calculate_path_length(pos_list)
             env_bridge.distance_to_goal.append(dis)
             is_success = dis < 20
+            # is_success = dis < 25
             if is_success:
                 env_bridge.success.append(1)
             else:
@@ -991,6 +1021,7 @@ def main():
                 "environment_sample_index": idx,
                 "instruction": original_text,
                 "success": int(dis < 20),
+                # "success": int(dis < 25),
                 "oracle_success": int(flag_osr == 2),
                 "navigation_error": float(dis),
                 "spl": float(sample_spl),
@@ -1005,6 +1036,7 @@ def main():
                 "completed_subgoals": completed_subgoals,
                 "final_subgoal_index": subgoal_index if decomposition is not None else None,
                 "hierarchical_finished": hierarchical_finished,
+                "stopped_on_final_subgoal_entry": stopped_on_final_subgoal_entry,
             }
             sample_results.append(sample_result)
             with results_path.open("a", encoding="utf-8") as results_file:

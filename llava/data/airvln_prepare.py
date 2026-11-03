@@ -1,0 +1,111 @@
+"""Validate native AirVLN annotations and build leakage-free compact manifests."""
+
+import hashlib
+import json
+import re
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def read_train_groups(workspace):
+    path = Path(workspace) / "DATA/data/aerialvln/train.json"
+    with path.open() as handle:
+        episodes = json.load(handle)["episodes"]
+    groups = {}
+    seen_episodes = set()
+    for episode in episodes:
+        tid, eid = str(episode["trajectory_id"]), str(episode["episode_id"])
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", tid) or eid in seen_episodes:
+            raise ValueError("Unsafe trajectory ID or duplicate episode ID")
+        seen_episodes.add(eid)
+        actions = episode["actions"]
+        if (
+            not actions
+            or actions[-1] != 0
+            or 0 in actions[:-1]
+            or any(type(a) is not int or not 0 <= a < 8 for a in actions)
+            or len(episode["reference_path"]) != len(actions)
+        ):
+            raise ValueError(f"Invalid native action/observation alignment for {eid}")
+        signature = digest(
+            {k: episode[k] for k in ("scene_id", "actions", "reference_path", "start_position", "start_rotation")}
+        )
+        if tid in groups and groups[tid]["signature"] != signature:
+            raise ValueError(f"Inconsistent annotations sharing trajectory_id={tid}")
+        if tid not in groups:
+            groups[tid] = {"trajectory_id": tid, "signature": signature, "episode": episode, "episodes": []}
+        instruction = episode["instruction"]["instruction_text"]
+        if not isinstance(instruction, str) or not instruction.strip():
+            raise ValueError(f"Missing full instruction for {eid}")
+        groups[tid]["episodes"].append({"episode_id": eid, "instruction": instruction})
+    # Inspect official validation files only to reject ID leakage, never to build labels.
+    for split in ("val_seen", "val_unseen"):
+        with (path.parent / f"{split}.json").open() as handle:
+            held_out = json.load(handle)["episodes"]
+        if set(groups) & {str(e["trajectory_id"]) for e in held_out}:
+            raise ValueError(f"train/{split} trajectory overlap; repair source split provenance")
+    return groups
+
+
+def validate_rgb(array):
+    array = np.asarray(array)
+    if array.ndim != 3 or array.shape[-1] != 3 or array.dtype != np.uint8 or not array.size:
+        raise ValueError(f"Require uint8 HWC RGB, got {array.shape}/{array.dtype}")
+    if not array.any():
+        raise ValueError("All-black RGB frame")
+    return array
+
+
+def write_manifests(output, records, source_metadata, dev_fraction=0.1, seed=100):
+    if not 0 < dev_fraction < 1 or len(records) < 2:
+        raise ValueError("Need at least two complete trajectories and 0 < dev_fraction < 1")
+    ordered = sorted(records, key=lambda r: digest([seed, r["trajectory_id"]]))
+    dev_count = max(1, min(len(ordered) - 1, round(len(ordered) * dev_fraction)))
+    partitions = {"dev": ordered[:dev_count], "train": ordered[dev_count:]}
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    report = {}
+    dataset_id = digest(
+        {
+            "trajectories": sorted((r["trajectory_id"], r["signature"], r["episodes"]) for r in records),
+            "source": source_metadata,
+        }
+    )
+    for name, rows in partitions.items():
+        counts = Counter()
+        for row in rows:
+            for action in row["actions"]:
+                counts[action] += len(row["episodes"])
+        metadata = {
+            "schema_version": 1,
+            "source_split": "train",
+            "partition": name,
+            "action_space": "airvln",
+            "history": "recent",
+            "dataset_id": dataset_id,
+            "seed": seed,
+            "dev_fraction": dev_fraction,
+            **source_metadata,
+        }
+        target = output / f"{name}.json"
+        temporary = target.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps({"metadata": metadata, "trajectories": rows}, ensure_ascii=False) + "\n")
+        if target.exists() and target.read_bytes() != temporary.read_bytes():
+            temporary.unlink()
+            raise ValueError(
+                "Prepared manifests would change. Use a new output directory for a different dataset/subset"
+            )
+        temporary.replace(target)
+        report[name] = {
+            "trajectories": len(rows),
+            "episodes": sum(len(r["episodes"]) for r in rows),
+            "steps": sum(counts.values()),
+            "action_counts": dict(sorted(counts.items())),
+        }
+    return report

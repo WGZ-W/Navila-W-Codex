@@ -203,7 +203,11 @@ class DillmStyleMFDClassifier(nn.Module):
 
 
 class CompletionFeatureTracker:
-    """Construct causal features and retain only current-subgoal statistics."""
+    """Construct causal features and retain only current-subgoal statistics.
+
+    Optional elapsed_steps uses a caller's execution clock. Omit it to retain
+    the original per-observation counter used by training and OpenFly.
+    """
 
     def reset(self) -> None:
         self.previous_score: Optional[float] = None
@@ -219,9 +223,15 @@ class CompletionFeatureTracker:
         score_next: Optional[float],
         is_final: bool,
         max_steps: int,
+        elapsed_steps: Optional[int] = None,
     ) -> tuple[float, ...]:
         if max_steps <= 0:
             raise ValueError("max_steps must be positive")
+        if elapsed_steps is not None:
+            if isinstance(elapsed_steps, bool) or not isinstance(elapsed_steps, int) or elapsed_steps < 0:
+                raise ValueError("elapsed_steps must be a nonnegative integer")
+            if self.previous_score is not None and elapsed_steps <= self.active_steps:
+                raise ValueError("elapsed_steps must advance before another completion observation")
         score_current = float(score_current)
         delta = 0.0 if self.previous_score is None else score_current - self.previous_score
         self.peak_score = max(self.peak_score, score_current)
@@ -229,7 +239,7 @@ class CompletionFeatureTracker:
         has_next = score_next is not None
         normalized_next = float(score_next) if has_next else 0.0
         margin = normalized_next - score_current if has_next else 0.0
-        self.active_steps += 1
+        self.active_steps = self.active_steps + 1 if elapsed_steps is None else elapsed_steps
         progress = min(self.active_steps / max_steps, 2.0)
         self.previous_score = score_current
         return (
@@ -287,10 +297,11 @@ class LearnedCompletionController:
         action_id: int,
         is_final: bool,
         max_steps: int,
+        elapsed_steps: Optional[int] = None,
     ) -> CompletionDecision:
         if not 0 <= action_id <= self.model.config.num_actions:
             raise ValueError(f"action_id must be in [0, {self.model.config.num_actions}]")
-        features = self.tracker.step(score_current, score_next, is_final, max_steps)
+        features = self.tracker.step(score_current, score_next, is_final, max_steps, elapsed_steps=elapsed_steps)
         feature_tensor = torch.tensor(features, dtype=torch.float32, device=self.device).view(1, 1, -1)
         action_tensor = torch.tensor([[action_id]], dtype=torch.long, device=self.device)
         logits, self.hidden = self.model(feature_tensor, action_tensor, hidden=self.hidden)

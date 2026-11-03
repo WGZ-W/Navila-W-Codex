@@ -1,0 +1,7 @@
+# Install into the existing navila environment; keep its Torch/CUDA/Transformers versions.
+gym==0.17.3
+lmdb==1.4.1
+fastdtw==0.3.4
+msgpack-numpy==0.4.8
+numba>=0.57,<0.61
+igraph>=0.10,<0.12

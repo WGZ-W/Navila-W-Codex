@@ -46,6 +46,9 @@ class LlavaConfig(PretrainedConfig):
         time_token_format=None,
         enable_action_head=False,
         num_actions=10,
+        navigation_action_space="openfly",
+        navigation_history="igks",
+        navigation_rgb_order="RGB",
         action_head_dropout=0.0,
         action_loss_weight=1.0,
         enable_history_mamba=False,
@@ -86,6 +89,9 @@ class LlavaConfig(PretrainedConfig):
         self.time_token_format = time_token_format
         self.enable_action_head = enable_action_head
         self.num_actions = num_actions
+        self.navigation_action_space = navigation_action_space
+        self.navigation_history = navigation_history
+        self.navigation_rgb_order = navigation_rgb_order
         self.action_head_dropout = action_head_dropout
         self.action_loss_weight = action_loss_weight
         self.enable_history_mamba = enable_history_mamba

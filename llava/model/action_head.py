@@ -62,13 +62,23 @@ def action_vector_to_id(action: Union[Sequence[float], np.ndarray, torch.Tensor]
     return int(matched_ids.item())
 
 
+def format_navigation_action_prompt(instruction: str, action_space: str = "openfly") -> str:
+    if action_space == "openfly":
+        return format_openfly_action_prompt(instruction)
+    if action_space != "airvln":
+        raise ValueError(f"Unknown navigation action space: {action_space}")
+    if not isinstance(instruction, str) or not instruction.strip():
+        raise ValueError("AerialVLN instructions must be non-empty strings")
+    return f"Select the next AerialVLN navigation action (0-7) for this instruction: {instruction.strip()}"
+
+
 class OpenFlyActionHead(nn.Module):
-    """Pool one multimodal sequence and classify it into an OpenFly action."""
+    """Pool a multimodal sequence into OpenFly10 or native AirVLN8 logits."""
 
     def __init__(self, hidden_size: int, num_actions: int = 10, dropout: float = 0.0) -> None:
         super().__init__()
-        if num_actions != len(OPENFLY_ACTION_VECTORS):
-            raise ValueError(f"OpenFly requires exactly {len(OPENFLY_ACTION_VECTORS)} actions, got {num_actions}")
+        if num_actions not in (8, len(OPENFLY_ACTION_VECTORS)):
+            raise ValueError(f"Navigation heads support 8 AirVLN or 10 OpenFly actions, got {num_actions}")
         if not 0.0 <= dropout < 1.0:
             raise ValueError("Action-head dropout must be in [0, 1)")
         self.num_actions = num_actions

@@ -141,3 +141,16 @@ def register_datasets_mixtures():
         description="Legacy JSON OpenFly trajectory adapter.",
     )
     add_dataset(openfly_json)
+
+    for partition in ("train", "dev"):
+        add_dataset(
+            Dataset(
+                dataset_name=f"airvln_{partition}",
+                dataset_type="airvln",
+                data_path=os.environ.get(
+                    f"AIRVLN_{partition.upper()}_MANIFEST", f"data/airvln/full_instruction/{partition}.json"
+                ),
+                image_path=None,
+                description="Prepared AirVLN native8 full-instruction action samples.",
+            )
+        )

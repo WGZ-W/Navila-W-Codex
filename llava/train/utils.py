@@ -102,6 +102,8 @@ def prepare_config_for_training(
     config.tune_mm_projector = training_args.tune_mm_projector
     config.enable_action_head = model_args.enable_action_head
     config.num_actions = model_args.num_actions
+    config.navigation_action_space = getattr(model_args, "navigation_action_space", "openfly")
+    config.navigation_history = getattr(model_args, "navigation_history", "igks")
     config.action_head_dropout = model_args.action_head_dropout
     config.action_loss_weight = model_args.action_loss_weight
     config.tune_action_head = training_args.tune_action_head

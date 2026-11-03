@@ -16,6 +16,8 @@
 # This file is modified from https://github.com/haotian-liu/LLaVA/
 
 
+import argparse
+from contextlib import ExitStack, contextmanager
 from unittest import mock
 import sys
 from pathlib import Path
@@ -39,10 +41,23 @@ def __iter__(self):
     return self.batch_sampler.__iter__()
 
 
+@contextmanager
+def batch_sharding_context(argv=None):
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--navigation_action_space", default="openfly")
+    args, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
+    with ExitStack() as stack:
+        # Legacy VILA samplers already shard by rank. AirVLN uses standard
+        # map-style samplers and must retain Accelerate's own DDP sharding.
+        if args.navigation_action_space != "airvln":
+            stack.enter_context(mock.patch("accelerate.data_loader.BatchSamplerShard.__len__", new=__len__))
+            stack.enter_context(mock.patch("accelerate.data_loader.BatchSamplerShard.__iter__", new=__iter__))
+        yield
+
+
 if __name__ == "__main__":
     with (
         mock.patch("transformers.image_processing_utils.normalize", new=patched_normalize),
-        mock.patch("accelerate.data_loader.BatchSamplerShard.__len__", new=__len__),
-        mock.patch("accelerate.data_loader.BatchSamplerShard.__iter__", new=__iter__),
+        batch_sharding_context(),
     ):
         train()

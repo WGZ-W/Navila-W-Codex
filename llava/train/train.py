@@ -401,15 +401,20 @@ def train():
 
     parser = HfArgumentParser((ModelArguments, DataArguments, TrainingArguments))
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
-    if model_args.enable_action_head:
+    if model_args.enable_action_head and model_args.navigation_action_space == "openfly":
         RLDSPipelineConfig.from_env()  # Reject invalid resource bounds before loading the 8B base.
     openfly_lora = model_args.enable_action_head and training_args.lora_enable
     if openfly_lora:
         validate_openfly_lora_args(training_args)
 
     if model_args.enable_action_head:
-        if model_args.num_actions != 10:
-            raise ValueError("The OpenFly action head requires --num_actions 10")
+        expected_actions = {"openfly": 10, "airvln": 8}.get(model_args.navigation_action_space)
+        if expected_actions is None or model_args.num_actions != expected_actions:
+            raise ValueError("Use --navigation_action_space openfly --num_actions 10 or airvln --num_actions 8")
+        if model_args.navigation_action_space == "airvln":
+            if data_args.data_mixture != "airvln_train" or model_args.navigation_history != "recent":
+                raise ValueError("AirVLN baseline requires airvln_train and --navigation_history recent")
+            training_args.label_names = ["action_labels"]
         if training_args.seq_parallel_size > 1:
             raise ValueError("OpenFly action classification does not support sequence parallelism")
 
@@ -793,6 +798,8 @@ def train():
         training_args=training_args,
     )
     record_memory("after_dataset_build")
+    if model_args.navigation_action_space == "airvln":
+        model.config.navigation_rgb_order = data_module["train_dataset"].datasets[0].meta["rgb_order"]
 
     # Add a training step_end callback to check whether to autosuspend.
     callbacks = [AutoResumeCallback()]
@@ -844,7 +851,17 @@ def train():
     )
 
     # trainer.evaluate()
-    trainer.train(resume_from_checkpoint=resume_path if resume_from_checkpoint else None)
+    train_result = trainer.train(resume_from_checkpoint=resume_path if resume_from_checkpoint else None)
+    if model_args.navigation_action_space == "airvln":
+        trainer.save_metrics("train", train_result.metrics)
+        trainer.save_metrics("eval", trainer.evaluate())
+        count = min(len(trainer.train_dataset), data_args.airvln_train_probe_samples)
+        if count > 0:
+            from torch.utils.data import Subset
+
+            indices = [round(i * (len(trainer.train_dataset) - 1) / max(1, count - 1)) for i in range(count)]
+            metrics = trainer.evaluate(Subset(trainer.train_dataset, indices), metric_key_prefix="train_probe")
+            trainer.save_metrics("train_probe", metrics)
 
     if training_args.debug_e2e:
         exit()

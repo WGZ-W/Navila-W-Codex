@@ -39,6 +39,7 @@ htmlcov/
 
 # Generated completion features, labels, and worker shards
 /data/subgoal_completion/
+/data/airvln/
 
 # Keep dataset examples eligible for version control
 !**/alpaca-data-conversation.json

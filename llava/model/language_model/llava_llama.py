@@ -27,7 +27,7 @@ from transformers import AutoConfig, AutoModel, PretrainedConfig, PreTrainedMode
 from transformers.modeling_outputs import CausalLMOutputWithPast, SequenceClassifierOutputWithPast
 
 from llava.mm_utils import process_images
-from llava.model.action_head import OpenFlyActionHead, format_openfly_action_prompt
+from llava.model.action_head import OpenFlyActionHead, format_navigation_action_prompt
 from llava.model.loss import soft_cross_entropy
 from llava.utils.media import extract_media
 from llava.utils.tokenizer import tokenize_conversation
@@ -330,7 +330,10 @@ class LlavaLlamaModel(LlavaMetaModel, LlavaMetaForCausalLM, PreTrainedModel):
             conversation = [
                 {
                     "from": "human",
-                    "value": prompt_images + [format_openfly_action_prompt(instruction)],
+                    "value": prompt_images
+                    + [format_navigation_action_prompt(
+                        instruction, getattr(self.config, "navigation_action_space", "openfly")
+                    )],
                 }
             ]
             media = extract_media(conversation, self.config)
@@ -388,6 +391,8 @@ class LlavaLlamaModel(LlavaMetaModel, LlavaMetaForCausalLM, PreTrainedModel):
         action_id = int(outputs.logits.argmax(dim=-1)[0].item())
         if return_action_id:
             return action_id
+        if getattr(self.config, "navigation_action_space", "openfly") == "airvln":
+            raise ValueError("AirVLN uses native action IDs; call predict_action(return_action_id=True)")
         action_vector = self.get_action_head().action_ids_to_vectors(torch.tensor(action_id))
         return action_vector.cpu().numpy().astype(np.float32)
 

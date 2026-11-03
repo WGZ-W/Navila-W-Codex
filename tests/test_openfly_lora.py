@@ -20,8 +20,11 @@ from llava.train.llava_trainer import LLaVATrainer
 class TinyActionModel(PreTrainedModel):
     config_class = PretrainedConfig
 
-    def __init__(self):
-        super().__init__(PretrainedConfig(enable_action_head=True, enable_history_mamba=True))
+    def __init__(self, num_actions=10):
+        super().__init__(PretrainedConfig(
+            enable_action_head=True, enable_history_mamba=True, num_actions=num_actions,
+            navigation_action_space="airvln" if num_actions == 8 else "openfly",
+        ))
         self.llm = LlamaForCausalLM(
             LlamaConfig(
                 vocab_size=16,
@@ -36,7 +39,7 @@ class TinyActionModel(PreTrainedModel):
         self.mm_projector = nn.Linear(4, 16)
         self.history_mamba = nn.Linear(4, 4)
         self.history_projector = nn.Linear(4, 16)
-        self.action_head = nn.Linear(16, 10)
+        self.action_head = nn.Linear(16, num_actions)
 
     def forward(self, features, action_labels=None):
         current = self.mm_projector(self.vision_tower(features))
@@ -109,9 +112,10 @@ def test_only_llm_adapters_and_navigation_branches_are_trainable(tmp_path):
             assert torch.equal(layer.base_layer.weight, frozen_llm[name + ".weight"])
 
 
-def test_compact_save_reload_and_merge_preserve_predictions(tmp_path):
+@pytest.mark.parametrize("num_actions", [8, 10])
+def test_compact_save_reload_and_merge_preserve_predictions(tmp_path, num_actions):
     torch.manual_seed(4)
-    base = TinyActionModel()
+    base = TinyActionModel(num_actions)
     initial = copy.deepcopy(base.state_dict())
     model = apply_openfly_lora(base, make_args(tmp_path), str(tmp_path / "base"))
     for name, parameter in model.named_parameters():
@@ -125,7 +129,7 @@ def test_compact_save_reload_and_merge_preserve_predictions(tmp_path):
     assert not (tmp_path / "model.safetensors").exists()
     metadata = read_openfly_lora(tmp_path)
     assert all(name.split(".")[0] in BRANCHES for name in metadata["non_lora_keys"])
-    restored_base = TinyActionModel()
+    restored_base = TinyActionModel(num_actions)
     restored_base.load_state_dict(initial)
     restored = load_openfly_lora(restored_base, tmp_path)
     restored.eval()

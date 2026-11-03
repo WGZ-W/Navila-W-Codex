@@ -127,3 +127,69 @@ input ordering but not episode/step identities or IGKS cache compatibility.
 CPU unit tests cover adapter/branch gradients, frozen base weights, compact
 save/reload/merge, Trainer resume and evaluation entry-point detection. They
 do not replace a four-GPU or AirSim integration run.
+
+## Evaluate checkpoints sequentially
+
+The batch runner takes a snapshot of `checkpoint-<step>` directories and runs
+the existing subgoal-completion evaluator in numeric step order. It enables
+the GRU completion classifier and online IGKS through the existing launcher's
+defaults. Each checkpoint runs in a separate process; model memory is released
+when that evaluation exits. New checkpoints saved after discovery are not added.
+
+```bash
+conda activate navila
+cd /mnt/sdc/weiguanzhao/Navila-W-Codex
+
+# Inspect the selected checkpoints without loading models or starting AirSim.
+python scripts/navigation/eval_checkpoints.py --dry-run
+
+# Evaluate on GPU 0; auxiliary similarity/IGKS modules default to CPU.
+CUDA_VISIBLE_DEVICES=0 OPENFLY_EVAL_INFO=configs/eval.json \
+python scripts/navigation/eval_checkpoints.py \
+  --checkpoint-root ./checkpoints/navila-openfly-action-head-offline-lora-gpu123-fresh \
+  --min-step 1000 --max-step 18000
+```
+
+The evaluator still requires the simulator environments and decomposition/model
+paths used by `scripts/navigation/eval_with_subgoal_completion.sh`. All classifier,
+IGKS, and device environment overrides remain available. For example, use
+`SUBGOAL_COMPLETION_METHOD=dillm_mfd` for the adapted MFD baseline or set
+`SUBGOAL_SIGLIP_DEVICE=cuda:1 IGKS_DEVICE=cuda:1` with two visible, available GPUs.
+The root checkpoint directory must contain saved `checkpoint-<step>` children;
+the root itself is not evaluated as a final model.
+
+By default, results go into a new unique directory under `logs/eval/checkpoints/`.
+Each checkpoint gets `eval.log`, `samples.jsonl`, and `summary.json` in its own
+subdirectory. `batch-summary.json` records outcomes and full evaluation summaries
+after each checkpoint. `--output-dir` selects a different **new** directory;
+existing directories are rejected to prevent overwrites.
+
+A nonzero evaluator exit, missing/mismatched summary, partial run, empty evaluation,
+or image-processing failures marks that checkpoint as failed and stops the batch.
+`--continue-on-error` records failures and proceeds, but the batch still exits
+nonzero if any evaluation failed. Interrupting a run always stops the batch.
+Failed or interrupted simulator runs may require manual simulator cleanup before
+retrying. Successful evaluations use the evaluator's existing environment cleanup.
+
+## Stop on entry to the final subgoal (ablation)
+
+Set `SUBGOAL_STOP_ON_FINAL_ENTRY=1` to force STOP as soon as the completion
+controller advances to the last subgoal, before executing another movement.
+Earlier subgoal transitions still use the existing classifier/timeout policy.
+The final subgoal is not executed or marked completed. A single-subgoal episode
+stops at its initial pose. This requires the completion controller and a loaded
+episode decomposition; episodes without a decomposition keep the normal policy.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 SUBGOAL_STOP_ON_FINAL_ENTRY=1 \
+python scripts/navigation/eval_checkpoints.py --min-step 18000 --max-step 18000
+```
+
+The same flag works with `scripts/navigation/eval_with_subgoal_completion.sh`
+for a single explicitly selected `NAVILA_MODEL_PATH`. Its default is `0`.
+`SUBGOAL_ALLOW_UNCONFIRMED_FINAL_STOP=1` is different: it permits a model-predicted
+STOP while the final subgoal is active, without forcing one on entry.
+
+SR, OSR, NE, and SPL are still measured at the actual visited positions; entry
+does not grant success. Sample results record `stopped_on_final_subgoal_entry`;
+summaries record `stop_on_final_subgoal_entry` and `final_subgoal_entry_stops`.

@@ -728,6 +728,8 @@ class LLaVATrainer(Trainer):
         return loss
 
     def _get_train_sampler(self) -> Optional[torch.utils.data.Sampler]:
+        if getattr(getattr(self.model, "config", None), "navigation_action_space", "openfly") == "airvln":
+            return super()._get_train_sampler()
         if isinstance(self.train_dataset, IterableDataset):
             return None
         if self.train_dataset is None or not has_length(self.train_dataset):
@@ -776,6 +778,8 @@ class LLaVATrainer(Trainer):
         #     return super()._get_train_sampler()
 
     def _get_eval_sampler(self, eval_dataset: Dataset) -> Optional[torch.utils.data.Sampler]:
+        if getattr(getattr(self.model, "config", None), "navigation_action_space", "openfly") == "airvln":
+            return super()._get_eval_sampler(eval_dataset)
         if self.eval_dataset is None or not has_length(self.eval_dataset):
             return None
 

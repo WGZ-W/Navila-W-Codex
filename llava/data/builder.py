@@ -82,6 +82,7 @@ def build_dataset_legacy(
 ) -> Dataset:
     from llava.data.dataset import DummyDataset, LazyEnvDropDataset, LazySupervisedDataset, LazyVLNCEDataset
     from llava.data.openfly import OpenFlyActionDataset, OpenFlyRLDSActionDataset
+    from llava.data.airvln import AirVLNActionDataset
 
     dataset = DATASETS_LEGACY[name]
     dataset_type = dataset.dataset_type
@@ -95,6 +96,8 @@ def build_dataset_legacy(
         dataset_cls = OpenFlyActionDataset
     elif dataset_type == "openfly_rlds":
         dataset_cls = OpenFlyRLDSActionDataset
+    elif dataset_type == "airvln":
+        dataset_cls = AirVLNActionDataset
     else:
         raise NotImplementedError(f"{dataset_type} is not supported.")
 

@@ -2698,8 +2698,25 @@ def make_supervised_data_module(
             ring_type=ring_type,
         )
 
-    return dict(
-        train_dataset=train_dataset,
-        # eval_dataset=eval_dataset,
-        data_collator=data_collator,
-    )
+    result = dict(train_dataset=train_dataset, data_collator=data_collator)
+    if data_args.data_mixture == "airvln_train":
+        if data_args.eval_data_mixture != "airvln_dev":
+            raise ValueError("AirVLN baseline requires --eval_data_mixture airvln_dev")
+        from torch.utils.data import Subset
+
+        from llava.data.airvln import validate_partitions
+        from llava.train.action_metrics import action_metrics, action_predictions
+
+        dev = build_dataset("airvln_dev", data_args, training_args, tokenizer)
+        validate_partitions(train_dataset.datasets[0], dev.datasets[0])
+        maximum = data_args.airvln_dev_max_samples
+        if maximum < 0:
+            raise ValueError("airvln_dev_max_samples must be nonnegative; 0 means all")
+        if maximum and len(dev) > maximum:
+            indices = [round(i * (len(dev) - 1) / max(1, maximum - 1)) for i in range(maximum)]
+            dev = Subset(dev, indices)
+        training_args.eval_sample_lens = [len(dev)]
+        result.update(
+            eval_dataset=dev, compute_metrics=action_metrics, preprocess_logits_for_metrics=action_predictions
+        )
+    return result

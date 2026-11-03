@@ -29,6 +29,8 @@ class DataArguments:
     image_aspect_ratio: Optional[str] = "resize"
     data_mixture: str = "llava_1_5_mm_align"
     eval_data_mixture: str = None
+    airvln_dev_max_samples: int = 2048
+    airvln_train_probe_samples: int = 256
     vflan_no_system_prompt: bool = False
     downsample_video: bool = False
     navila_video_sampler: bool = False
@@ -82,6 +84,8 @@ class ModelArguments:
     soft_ce_std: float = 1.0
     enable_action_head: bool = False
     num_actions: int = 10
+    navigation_action_space: str = "openfly"
+    navigation_history: str = "igks"
     action_head_dropout: float = 0.0
     action_loss_weight: float = 1.0
     enable_history_mamba: bool = False
