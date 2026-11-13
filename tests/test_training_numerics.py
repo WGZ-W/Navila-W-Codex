@@ -145,7 +145,8 @@ def test_parameter_and_restored_optimizer_corruption_are_rejected(tmp_path):
         callback.on_step_end(args, state, None, model=model)
 
 
-def test_corrupt_optimizer_update_stops_before_checkpoint_save(tmp_path):
+@pytest.mark.parametrize("mode", ["strict", "step"])
+def test_corrupt_optimizer_update_stops_before_checkpoint_save(tmp_path, mode):
     model = TinyClassifier()
 
     class CorruptingSGD(torch.optim.SGD):
@@ -158,7 +159,7 @@ def test_corrupt_optimizer_update_stops_before_checkpoint_save(tmp_path):
     optimizer = CorruptingSGD(model.parameters(), lr=0.01)
     trainer = LLaVATrainer(
         model=model,
-        args=training_args(tmp_path, max_steps=1, save_strategy="steps", save_steps=1),
+        args=training_args(tmp_path, max_steps=1, save_strategy="steps", save_steps=1, nonfinite_check_mode=mode),
         train_dataset=TinyStream(),
         optimizers=(optimizer, None),
     )
@@ -168,7 +169,8 @@ def test_corrupt_optimizer_update_stops_before_checkpoint_save(tmp_path):
 
 
 @pytest.mark.parametrize("batch_size", [2, 8])
-def test_bf16_amp_training_keeps_fp32_optimizer_states(tmp_path, batch_size):
+@pytest.mark.parametrize("mode", ["strict", "step"])
+def test_bf16_amp_training_keeps_fp32_optimizer_states(tmp_path, batch_size, mode):
     model = TinyClassifier()
     trainer = LLaVATrainer(
         model=model,
@@ -179,6 +181,7 @@ def test_bf16_amp_training_keeps_fp32_optimizer_states(tmp_path, batch_size):
             logging_steps=1,
             gradient_accumulation_steps=2,
             per_device_train_batch_size=batch_size,
+            nonfinite_check_mode=mode,
         ),
         train_dataset=TinyStream(),
     )
@@ -191,6 +194,130 @@ def test_bf16_amp_training_keeps_fp32_optimizer_states(tmp_path, batch_size):
     for values in trainer.optimizer.state.values():
         assert values["exp_avg"].dtype == torch.float32
         assert values["exp_avg_sq"].dtype == torch.float32
+
+
+@pytest.mark.parametrize("max_grad_norm", [0, 0.5])
+def test_step_checks_abort_bad_gradients_before_optimizer_update(tmp_path, max_grad_norm):
+    model = TinyClassifier(bad_backward=True)
+    before = {name: value.clone() for name, value in model.state_dict().items()}
+    trainer = LLaVATrainer(
+        model=model,
+        args=training_args(
+            tmp_path,
+            nonfinite_check_mode="step",
+            max_steps=1,
+            max_grad_norm=max_grad_norm,
+            per_device_train_batch_size=1,
+            gradient_accumulation_steps=16,
+        ),
+        train_dataset=TinyStream(),
+    )
+    # An epoch is shorter than accumulation: Trainer forces synchronization only
+    # after training_step returns. Both clipping and the optimizer hook must work.
+    with pytest.raises(FloatingPointError, match="gradient"):
+        trainer.train()
+    assert trainer.state.global_step == 0
+    assert not trainer.optimizer.state
+    assert all(torch.equal(value, before[name]) for name, value in model.state_dict().items())
+
+
+def test_step_checks_retain_bad_first_microbatch_even_with_finite_gradients(tmp_path):
+    class BadFirstLogits(TinyClassifier):
+        calls = 0
+
+        def forward(self, features, action_labels):
+            outputs = super().forward(features, action_labels)
+            self.calls += 1
+            if self.calls == 1:
+                # Loss and backward remain finite; only the diagnostic logits fail.
+                outputs["logits"] = torch.full_like(outputs["logits"], float("nan"))
+            return outputs
+
+    model = BadFirstLogits()
+    before = model.action_head.weight.detach().clone()
+    trainer = LLaVATrainer(
+        model=model,
+        args=training_args(
+            tmp_path,
+            nonfinite_check_mode="step",
+            max_steps=1,
+            per_device_train_batch_size=1,
+            gradient_accumulation_steps=4,
+        ),
+        train_dataset=TinyStream(),
+    )
+    with pytest.raises(FloatingPointError, match="accumulation.*logits"):
+        trainer.train()
+    assert model.calls == 4
+    assert torch.equal(model.action_head.weight, before)
+
+
+@pytest.mark.parametrize("max_grad_norm", [0, 0.5])
+def test_step_checks_preserve_finite_optimizer_updates(tmp_path, max_grad_norm):
+    states = []
+    for mode in ("strict", "step"):
+        torch.manual_seed(17)
+        model = TinyClassifier()
+        trainer = LLaVATrainer(
+            model=model,
+            args=training_args(
+                tmp_path / mode,
+                nonfinite_check_mode=mode,
+                max_steps=3,
+                max_grad_norm=max_grad_norm,
+                per_device_train_batch_size=1,
+                gradient_accumulation_steps=4,
+            ),
+            train_dataset=TinyStream(),
+        )
+        trainer.train()
+        states.append(model.state_dict())
+        assert not trainer._pending_numerical_checks
+    for name in states[0]:
+        torch.testing.assert_close(states[0][name], states[1][name], rtol=0, atol=0)
+
+
+def test_step_checks_reuse_clipping_norm_and_coordinate_twice_per_update(tmp_path, monkeypatch):
+    from llava.train import llava_trainer
+
+    contexts = []
+    original_check = numerics.require_finite
+
+    def record(checks, device, context):
+        contexts.append(context)
+        return original_check(checks, device, context)
+
+    def unexpected_gradient_scan(*args, **kwargs):
+        pytest.fail("Step checks should reuse Accelerate's clipping norm")
+
+    monkeypatch.setattr(numerics, "require_finite", record)
+    monkeypatch.setattr(llava_trainer, "require_finite", record)
+    monkeypatch.setattr(llava_trainer, "check_gradient_norm", unexpected_gradient_scan)
+    trainer = LLaVATrainer(
+        model=TinyClassifier(),
+        args=training_args(
+            tmp_path,
+            nonfinite_check_mode="step",
+            max_steps=2,
+            per_device_train_batch_size=1,
+            gradient_accumulation_steps=4,
+        ),
+        train_dataset=TinyStream(),
+    )
+    trainer.train()
+    assert sum(context.startswith("accumulation before optimizer") for context in contexts) == 2
+    assert sum(context.startswith("parameter update") for context in contexts) == 3  # Includes initialization.
+    assert len(contexts) == 6  # Two initialization checks, then two per update.
+
+
+def test_step_mode_evaluation_checks_are_immediate(tmp_path):
+    model = TinyClassifier()
+    trainer = LLaVATrainer(model=model, args=training_args(tmp_path, nonfinite_check_mode="step"))
+    with torch.no_grad():
+        model.history_mamba.D.fill_(float("nan"))
+    with pytest.raises(FloatingPointError, match="forward.*history_mamba"):
+        trainer.compute_loss(model, {"features": torch.ones(1, 2), "action_labels": torch.tensor([0])})
+    assert not trainer._pending_numerical_checks
 
 
 @pytest.mark.parametrize("bf16, fp16, expected", [(True, False, "torch.bfloat16"), (False, False, "torch.float32")])
@@ -314,9 +441,14 @@ def test_launcher_passes_stability_parameters_and_blocks_implicit_resume(tmp_pat
     assert f"exported memory directory: {output / 'logs' / 'memory-unit-test'}" in result.stdout
     enabled = "True" if train_mode == "lora" else "False"
     for setting in (
-        f"--lora_enable\n{enabled}", f"--lora_llm\n{enabled}", "--lora_vt\nFalse",
-        "--tune_language_model\nFalse", "--lora_r\n8", "--lora_alpha\n16",
-        "--lora_dropout\n0.1", "--lora_target_modules\nq_proj,v_proj",
+        f"--lora_enable\n{enabled}",
+        f"--lora_llm\n{enabled}",
+        "--lora_vt\nFalse",
+        "--tune_language_model\nFalse",
+        "--lora_r\n8",
+        "--lora_alpha\n16",
+        "--lora_dropout\n0.1",
+        "--lora_target_modules\nq_proj,v_proj",
     ):
         assert setting in result.stdout
     for setting in (

@@ -1,5 +1,10 @@
 # AerialVLN full-instruction baseline
 
+For a formal run using all valid already-collected training trajectories, see
+[the collected-data preparation and training guide](airvln_formal_training.md).
+It reuses raw RGB in episode caches, excludes missing/invalid trajectories and
+records actual coverage. No simulator or complete-source coverage is required.
+
 This pipeline fine-tunes NaVILA on **train.json only**. It uses native eight-class
 AirVLN actions, the original full instruction, one current RGB frame and the
 last four earlier RGB frames. It does not use subgoal decomposition, its completion
@@ -12,6 +17,11 @@ The inspected local train file contains 16386 episodes / 7326 trajectory IDs;
 these local counts differ from the original paper's release statistics. Treat the
 local file as the actual dataset version and report the generated coverage.
 Its trajectory IDs do not overlap the local val_seen/val_unseen files.
+Annotation validation additionally found two trajectories / six instructions
+containing IDs 8/9 and motion semantics incompatible with the current native8
+executor. Strict preparation rejects them with an explicit reason. With
+`--allow-partial`, both trajectories and all their instructions are excluded
+and listed in `coverage.json`; labels are never clipped or silently remapped.
 
 `prepare_airvln_training.py` groups instructions sharing `trajectory_id`, validates
 that their action/reference paths agree, and keeps all instructions together.
@@ -45,8 +55,10 @@ python scripts/navigation/prepare_airvln_training.py \
 ```
 
 This selects the first eight successfully validated cached trajectories. The
-explicit `--allow-partial` permits rejected/missing cache trajectories and records
-them in `coverage.json`; it is not a full-dataset claim. All-black, missing or
+explicit `--allow-partial` permits rejected annotations and rejected/missing cache
+trajectories and records them in `coverage.json`; it is not a full-dataset claim.
+Unsafe/duplicate IDs and official split leakage remain fatal in partial mode.
+All-black, missing or
 malformed frames reject the whole trajectory, rather than losing first/STOP
 supervision. Frames are exported once per trajectory as RGB PNGs. The compact
 `train.json` and `dev.json` reference those files and keep instructions/actions;
@@ -61,7 +73,7 @@ explicitly converts a known BGR source. This choice is saved for evaluation.
 ## Run the smoke training yourself
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 \
+CUDA_VISIBLE_DEVICES=0 GPUS_PER_NODE=1 \
 AIRVLN_TRAIN_MANIFEST=./data/airvln/smoke8/train.json \
 AIRVLN_DEV_MANIFEST=./data/airvln/smoke8/dev.json \
 OUTPUT_DIR=./checkpoints/navila-airvln-smoke8 \
@@ -81,6 +93,16 @@ The vision/LLM base is frozen, while projectors, HistoryMamba and the action hea
 remain trainable. FP32 trainable masters, finite checks, gradient clipping and
 memory logging reuse the existing trainer. The launcher uses DDP, batch 1 per GPU,
 and no DeepSpeed. Actual GPU memory/runtime must be checked on the machine.
+If unset, `GPUS_PER_NODE` follows the number of entries in `CUDA_VISIBLE_DEVICES`
+(the default device list is `0`). An inherited value larger than that list is
+rejected before model loading. Set both explicitly to avoid carrying an old
+four-worker setting into a single-GPU smoke run. Device IDs are checked as
+configuration strings; the launcher does not probe installed GPUs during preflight.
+
+Startup configuration, data preflight output and training stdout/stderr are saved
+together in `${OUTPUT_DIR}/logs/train-<timestamp>-<pid>.log`. This includes failures
+before `torchrun`; the log prints the device list and worker count. Metadata
+preflight runs with CUDA hidden. Memory telemetry remains under `logs/memory-*`.
 
 Teacher-forced dev evaluation reports accuracy, balanced accuracy, eight action
 recalls/supports and the forward-only reference accuracy. It defaults to at most
@@ -115,14 +137,15 @@ Default accumulation is 8, giving global batch 24 for three GPUs. It is
 configurable. Checkpoints save every 1000 optimizer steps and retain all by
 default. Do not compare different methods with unequal data coverage or budgets.
 
-To prepare a complete new RGB set, keep the dedicated AirVLN server running and
-render expert train trajectories instead of reading old caches:
+To render all compatible native8 trajectories afresh, keep the dedicated AirVLN
+server running and collect expert train frames instead of reading old caches:
 
 ```bash
 python scripts/navigation/prepare_airvln_training.py \
-  --collect --output ./data/airvln/collected_train
+  --collect --allow-partial --output ./data/airvln/collected_train
 ```
 
+The two incompatible annotation trajectories remain excluded and reported.
 This does not load the navigation model. It checks native XYZ/yaw against the
 reference before saving each pre-action frame, waits for nonblack frames, and
 fails visibly on collection/alignment errors. As in native teacher-forced

@@ -13,43 +13,84 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def read_train_groups(workspace):
+def read_train_groups(workspace, *, allow_partial=False, rejected=None):
+    """Validate whole trajectories; optional exclusions never alter action IDs.
+
+    Split leakage and ambiguous/unsafe IDs always fail, even in partial mode.
+    The caller supplies ``rejected`` to include annotation exclusions in its
+    coverage report alongside missing or malformed RGB trajectories.
+    """
     path = Path(workspace) / "DATA/data/aerialvln/train.json"
     with path.open() as handle:
         episodes = json.load(handle)["episodes"]
-    groups = {}
+    raw_groups = {}
     seen_episodes = set()
     for episode in episodes:
         tid, eid = str(episode["trajectory_id"]), str(episode["episode_id"])
         if not re.fullmatch(r"[A-Za-z0-9_-]+", tid) or eid in seen_episodes:
             raise ValueError("Unsafe trajectory ID or duplicate episode ID")
         seen_episodes.add(eid)
-        actions = episode["actions"]
-        if (
-            not actions
-            or actions[-1] != 0
-            or 0 in actions[:-1]
-            or any(type(a) is not int or not 0 <= a < 8 for a in actions)
-            or len(episode["reference_path"]) != len(actions)
-        ):
-            raise ValueError(f"Invalid native action/observation alignment for {eid}")
-        signature = digest(
-            {k: episode[k] for k in ("scene_id", "actions", "reference_path", "start_position", "start_rotation")}
-        )
-        if tid in groups and groups[tid]["signature"] != signature:
-            raise ValueError(f"Inconsistent annotations sharing trajectory_id={tid}")
-        if tid not in groups:
-            groups[tid] = {"trajectory_id": tid, "signature": signature, "episode": episode, "episodes": []}
-        instruction = episode["instruction"]["instruction_text"]
-        if not isinstance(instruction, str) or not instruction.strip():
-            raise ValueError(f"Missing full instruction for {eid}")
-        groups[tid]["episodes"].append({"episode_id": eid, "instruction": instruction})
+        raw_groups.setdefault(tid, []).append(episode)
     # Inspect official validation files only to reject ID leakage, never to build labels.
     for split in ("val_seen", "val_unseen"):
         with (path.parent / f"{split}.json").open() as handle:
             held_out = json.load(handle)["episodes"]
-        if set(groups) & {str(e["trajectory_id"]) for e in held_out}:
+        if set(raw_groups) & {str(e["trajectory_id"]) for e in held_out}:
             raise ValueError(f"train/{split} trajectory overlap; repair source split provenance")
+    groups = {}
+    for tid, related in raw_groups.items():
+        group = None
+        try:
+            for episode in related:
+                eid = str(episode["episode_id"])
+                actions = episode["actions"]
+                if not actions:
+                    raise ValueError(f"Empty actions for {eid}")
+                invalid = [
+                    (step, action)
+                    for step, action in enumerate(actions)
+                    if type(action) is not int or not 0 <= action < 8
+                ]
+                if invalid:
+                    raise ValueError(
+                        f"Unsupported native action IDs for {eid}: {invalid[:8]}; "
+                        "expected integer IDs 0..7. Other action protocols cannot be remapped implicitly."
+                    )
+                if actions[-1] != 0 or 0 in actions[:-1]:
+                    raise ValueError(f"Require a single terminal STOP for {eid}")
+                if len(episode["reference_path"]) != len(actions):
+                    raise ValueError(
+                        f"Action/observation length mismatch for {eid}: "
+                        f"actions={len(actions)}, reference_path={len(episode['reference_path'])}"
+                    )
+                signature = digest(
+                    {
+                        k: episode[k]
+                        for k in ("scene_id", "actions", "reference_path", "start_position", "start_rotation")
+                    }
+                )
+                if group is not None and group["signature"] != signature:
+                    raise ValueError(f"Inconsistent annotations sharing trajectory_id={tid}")
+                instruction = episode["instruction"]["instruction_text"]
+                if not isinstance(instruction, str) or not instruction.strip():
+                    raise ValueError(f"Missing full instruction for {eid}")
+                if group is None:
+                    group = {"trajectory_id": tid, "signature": signature, "episode": episode, "episodes": []}
+                group["episodes"].append({"episode_id": eid, "instruction": instruction})
+        except (KeyError, TypeError, ValueError) as error:
+            if not allow_partial:
+                raise ValueError(f"Invalid annotations for trajectory {tid}: {error}") from error
+            if rejected is not None:
+                rejected.append(
+                    {
+                        "trajectory_id": tid,
+                        "episode_ids": [str(row["episode_id"]) for row in related],
+                        "stage": "annotation",
+                        "error": str(error),
+                    }
+                )
+            continue
+        groups[tid] = group
     return groups
 
 

@@ -415,6 +415,19 @@ def train():
             if data_args.data_mixture != "airvln_train" or model_args.navigation_history != "recent":
                 raise ValueError("AirVLN baseline requires airvln_train and --navigation_history recent")
             training_args.label_names = ["action_labels"]
+            formal_training = any(
+                os.environ.get(name) == "1" for name in ("AIRVLN_FORMAL_TRAINING", "AIRVLN_REQUIRE_COMPLETE_DATA")
+            )
+            if formal_training:
+                budget_mode = os.environ.get("TRAIN_BUDGET_MODE", "epochs")
+                if budget_mode not in ("epochs", "steps"):
+                    raise ValueError("TRAIN_BUDGET_MODE must be epochs or steps")
+                if budget_mode == "epochs" and (
+                    training_args.max_steps != -1 or training_args.num_train_epochs < 1
+                ):
+                    raise ValueError("Formal AirVLN epoch mode requires --max_steps -1 and num_train_epochs >= 1")
+                if budget_mode == "steps" and training_args.max_steps <= training_args.warmup_steps:
+                    raise ValueError("Formal AirVLN step mode requires max_steps > warmup_steps >= 0")
         if training_args.seq_parallel_size > 1:
             raise ValueError("OpenFly action classification does not support sequence parallelism")
 

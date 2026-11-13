@@ -12,6 +12,43 @@ export TF_CPP_MIN_LOG_LEVEL="${TF_CPP_MIN_LOG_LEVEL:-3}"
 MODEL_PATH="${MODEL_PATH:-/mnt/sdc/weiguanzhao/navila-llama3-8b-8f}"
 OUTPUT_DIR="${OUTPUT_DIR:-${ROOT}/checkpoints/navila-airvln-full-lora}"
 TRAIN_MODE="${TRAIN_MODE:-lora}"
+mkdir -p "${OUTPUT_DIR}/logs"
+RUN_ID="$(date '+%Y%m%d-%H%M%S')-$$"
+LOG_FILE="${OUTPUT_DIR}/logs/train-${RUN_ID}.log"
+export OPENFLY_MEMORY_LOG_DIR="${OPENFLY_MEMORY_LOG_DIR-${OUTPUT_DIR}/logs/memory-${RUN_ID}}"
+{
+echo "AirVLN full-instruction native8 baseline; history=recent4; mode=${TRAIN_MODE}"
+echo "Training log: ${LOG_FILE}"
+echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}; requested GPUS_PER_NODE=${GPUS_PER_NODE-auto}"
+echo "Budget=${TRAIN_BUDGET_MODE:-custom}; epochs=${NUM_TRAIN_EPOCHS:-3}; max_steps=${MAX_STEPS:--1}"
+echo "Warmup steps=${WARMUP_STEPS:-0}; ratio=${WARMUP_RATIO:-0.05}; nonfinite checks=${NONFINITE_CHECK_MODE:-strict}"
+# Inspect the configured device list only; do not initialize CUDA in preflight.
+if [[ -z "${CUDA_VISIBLE_DEVICES}" || "${CUDA_VISIBLE_DEVICES}" == *[[:space:]]* ||
+      "${CUDA_VISIBLE_DEVICES}" == ,* || "${CUDA_VISIBLE_DEVICES}" == *, ||
+      "${CUDA_VISIBLE_DEVICES}" == *,,* ]]; then
+    echo "CUDA_VISIBLE_DEVICES must list distinct GPU indices or UUIDs, e.g. 0 or 1,2,3" >&2; exit 1
+fi
+IFS=',' read -r -a SELECTED_GPU_IDS <<< "${CUDA_VISIBLE_DEVICES}"
+SEEN_GPU_IDS=","
+for GPU_ID in "${SELECTED_GPU_IDS[@]}"; do
+    if [[ ! "${GPU_ID}" =~ ^(0|[1-9][0-9]*|GPU-[[:alnum:]-]+|MIG-[[:alnum:]/-]+)$ ||
+          "${SEEN_GPU_IDS}" == *",${GPU_ID},"* ]]; then
+        echo "CUDA_VISIBLE_DEVICES must list distinct GPU indices or UUIDs; invalid/duplicate entry: ${GPU_ID}" >&2
+        exit 1
+    fi
+    SEEN_GPU_IDS+="${GPU_ID},"
+done
+GPUS_PER_NODE="${GPUS_PER_NODE:-${#SELECTED_GPU_IDS[@]}}"
+if [[ ! "${GPUS_PER_NODE}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "GPUS_PER_NODE must be a positive integer" >&2; exit 1
+fi
+if (( GPUS_PER_NODE > ${#SELECTED_GPU_IDS[@]} )); then
+    echo "GPUS_PER_NODE=${GPUS_PER_NODE} exceeds ${#SELECTED_GPU_IDS[@]} visible GPU(s) in CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}. Set both explicitly." >&2
+    exit 1
+fi
+echo "DDP workers: ${GPUS_PER_NODE}; batch per GPU: ${PER_DEVICE_TRAIN_BATCH_SIZE:-1}; accumulation: ${GRADIENT_ACCUMULATION_STEPS:-8}"
+echo "Model: ${MODEL_PATH}; output: ${OUTPUT_DIR}"
+echo "Train manifest: ${AIRVLN_TRAIN_MANIFEST}; dev manifest: ${AIRVLN_DEV_MANIFEST}"
 case "${TRAIN_MODE}" in
     lora) LORA=True ;;
     frozen) LORA=False ;;
@@ -27,13 +64,12 @@ if [[ "${ALLOW_AUTO_RESUME:-0}" != "1" ]]; then
         fi
     done
 fi
-mkdir -p "${OUTPUT_DIR}/logs"
 # Validate data provenance before loading 8B weights. Hashes also protect resume
 # from accidentally switching a small smoke-test dataset to a larger subset.
-python - "${MODEL_PATH}" "${OUTPUT_DIR}" <<'PY'
+CUDA_VISIBLE_DEVICES="" python - "${MODEL_PATH}" "${OUTPUT_DIR}" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
-from llava.data.airvln import AirVLNActionDataset, validate_partitions
+from llava.data.airvln import AirVLNActionDataset, validate_partitions, validate_complete_coverage, validate_collected_coverage
 from types import SimpleNamespace
 config = json.loads((Path(sys.argv[1]) / 'config.json').read_text())
 if config.get('enable_action_head') and config.get('num_actions', 10) != 8:
@@ -41,6 +77,11 @@ if config.get('enable_action_head') and config.get('num_actions', 10) != 8:
 args = SimpleNamespace(history_num_frames=4, enable_igks=False, igks_mode='disabled')
 datasets = [AirVLNActionDataset(os.environ[f'AIRVLN_{name}_MANIFEST'], None, None, args) for name in ('TRAIN', 'DEV')]
 validate_partitions(*datasets)
+if os.environ.get('AIRVLN_REQUIRE_COMPLETE_DATA') == '1':
+    validate_complete_coverage(*datasets)
+if os.environ.get('AIRVLN_REQUIRE_COLLECTED_DATA') == '1':
+    validate_collected_coverage(*datasets)
+    print('Collected-data coverage:', json.dumps(datasets[0].meta['coverage'], indent=2))
 provenance = {name: {'path': str(Path(os.environ[f'AIRVLN_{name}_MANIFEST']).resolve()),
                     'sha256': hashlib.sha256(Path(os.environ[f'AIRVLN_{name}_MANIFEST']).read_bytes()).hexdigest(),
                     'samples': len(dataset)} for name, dataset in zip(('TRAIN', 'DEV'), datasets)}
@@ -50,13 +91,7 @@ if target.exists() and json.loads(target.read_text()) != provenance:
 target.write_text(json.dumps(provenance, indent=2) + '\n')
 print(json.dumps(provenance, indent=2))
 PY
-RUN_ID="$(date '+%Y%m%d-%H%M%S')-$$"
-LOG_FILE="${OUTPUT_DIR}/logs/train-${RUN_ID}.log"
-export OPENFLY_MEMORY_LOG_DIR="${OPENFLY_MEMORY_LOG_DIR-${OUTPUT_DIR}/logs/memory-${RUN_ID}}"
-{
-echo "AirVLN full-instruction native8 baseline; history=recent4; mode=${TRAIN_MODE}"
-echo "Training log: ${LOG_FILE}"
-torchrun --standalone --nnodes=1 --nproc_per_node="${GPUS_PER_NODE:-1}" --master_port="${MASTER_PORT:-29501}" \
+torchrun --standalone --nnodes=1 --nproc_per_node="${GPUS_PER_NODE}" --master_port="${MASTER_PORT:-29501}" \
     llava/train/train_mem.py \
     --model_name_or_path "${MODEL_PATH}" --version llama_3 \
     --data_mixture airvln_train --eval_data_mixture airvln_dev \
@@ -72,18 +107,20 @@ torchrun --standalone --nnodes=1 --nproc_per_node="${GPUS_PER_NODE:-1}" --master
     --lora_alpha "${LORA_ALPHA:-32}" --lora_dropout 0.05 \
     --lora_target_modules q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj \
     --bf16 True --tf32 True --trainable_params_fp32 True --fail_on_nonfinite True \
+    --nonfinite_check_mode "${NONFINITE_CHECK_MODE:-strict}" \
     --action_head_dropout 0.1 --output_dir "${OUTPUT_DIR}" \
     --do_train True --do_eval True --remove_unused_columns False \
     --num_train_epochs "${NUM_TRAIN_EPOCHS:-3}" --max_steps "${MAX_STEPS:--1}" \
     --per_device_train_batch_size "${PER_DEVICE_TRAIN_BATCH_SIZE:-1}" --per_device_eval_batch_size 1 \
     --gradient_accumulation_steps "${GRADIENT_ACCUMULATION_STEPS:-8}" \
     --learning_rate "${LEARNING_RATE:-1e-5}" --weight_decay 0.01 --max_grad_norm 0.5 \
-    --warmup_ratio 0.05 --lr_scheduler_type cosine \
+    --warmup_steps "${WARMUP_STEPS:-0}" --warmup_ratio "${WARMUP_RATIO:-0.05}" --lr_scheduler_type cosine \
     --evaluation_strategy steps --eval_steps "${EVAL_STEPS:-1000}" \
     --save_strategy steps --save_steps "${SAVE_STEPS:-1000}" --save_total_limit "${SAVE_TOTAL_LIMIT:-0}" \
     --airvln_dev_max_samples "${DEV_MAX_SAMPLES:-2048}" --airvln_train_probe_samples "${TRAIN_PROBE_SAMPLES:-256}" \
     --logging_steps "${LOGGING_STEPS:-10}" --logging_nan_inf_filter False \
     --dispatch_batches False --ddp_find_unused_parameters False \
-    --model_max_length 4096 --gradient_checkpointing True --dataloader_num_workers 0 \
+    --model_max_length 4096 --gradient_checkpointing "${GRADIENT_CHECKPOINTING:-True}" \
+    --dataloader_num_workers "${DATALOADER_NUM_WORKERS:-0}" \
     --lazy_preprocess True --report_to none "$@"
 } 2>&1 | tee "${LOG_FILE}"

@@ -39,15 +39,20 @@ def check_named_tensors(values: Iterable[Tuple[str, torch.Tensor]], device: torc
     require_finite({name: torch.isfinite(value.detach()).all() for name, value in values}, device, context)
 
 
-def check_gradient_norm(model: torch.nn.Module, device: torch.device, step: int) -> torch.Tensor:
+def check_gradient_norm(model: torch.nn.Module, device: torch.device, step: int, checks=None) -> torch.Tensor:
     gradients = [(name, parameter.grad) for name, parameter in model.named_parameters() if parameter.grad is not None]
     if not gradients:
         total_norm = torch.zeros((), device=device)
-        require_finite({"gradient_total_norm": torch.isfinite(total_norm)}, device, f"backward at step {step}")
+        require_finite(
+            {**(checks or {}), "gradient_total_norm": torch.isfinite(total_norm)}, device, f"backward at step {step}"
+        )
         return total_norm
     norms = torch.stack([torch.linalg.vector_norm(gradient.detach().float()) for _, gradient in gradients])
     total_norm = torch.linalg.vector_norm(norms)
-    checks = {f"gradient:{name}": torch.isfinite(norm) for (name, _), norm in zip(gradients, norms)}
+    checks = {
+        **(checks or {}),
+        **{f"gradient:{name}": torch.isfinite(norm) for (name, _), norm in zip(gradients, norms)},
+    }
     checks["gradient_total_norm"] = torch.isfinite(total_norm)
     require_finite(checks, device, f"backward at step {step}")
     return total_norm.detach()

@@ -14,7 +14,7 @@ import torch
 from PIL import Image
 
 from llava.data import airvln
-from llava.data.airvln_prepare import write_manifests
+from llava.data.airvln_prepare import read_train_groups, write_manifests
 from llava.model.action_head import OpenFlyActionHead, format_navigation_action_prompt, format_openfly_action_prompt
 from llava.model.configuration_llava import LlavaConfig
 from llava.navigation.airvln import RecentHistorySelector
@@ -99,6 +99,10 @@ def test_train_dev_partition_is_grouped_and_provenance_checked(prepared):
     assert {r["trajectory_id"] for r in train.trajectories}.isdisjoint(r["trajectory_id"] for r in dev.trajectories)
     with pytest.raises(ValueError, match="leakage"):
         airvln.validate_partitions(train, train)
+    with pytest.raises(ValueError, match="complete compatible train coverage"):
+        airvln.validate_complete_coverage(train, dev)
+    with pytest.raises(ValueError, match="audited collected-data snapshot"):
+        airvln.validate_collected_coverage(train, dev)
 
 
 def test_official_validation_cannot_be_used_as_training_source(prepared):
@@ -220,7 +224,62 @@ def test_manifests_cannot_silently_change_an_existing_experiment(tmp_path):
         write_manifests(tmp_path, rows[:2], {"rgb_order": "RGB"})
 
 
-@pytest.mark.parametrize("invalid", [None, "missing", "black"])
+@pytest.fixture
+def annotation_source(tmp_path):
+    folder = tmp_path / "DATA/data/aerialvln"
+    folder.mkdir(parents=True)
+
+    def episode(eid, tid, action):
+        return {
+            "episode_id": eid,
+            "trajectory_id": tid,
+            "scene_id": 1,
+            "actions": [action, 0],
+            "reference_path": [[0, 0, 0, 0, 0, 0], [0, 0, -2, 0, 0, 0]],
+            "start_position": [0, 0, 0],
+            "start_rotation": [1, 0, 0, 0],
+            "instruction": {"instruction_text": "rise and stop"},
+        }
+
+    rows = [episode("valid", "good", 4), episode("sibling", "bad", 4), episode("legacy", "bad", 9)]
+    (folder / "train.json").write_text(json.dumps({"episodes": rows}))
+    for split in ("val_seen", "val_unseen"):
+        (folder / f"{split}.json").write_text('{"episodes": []}')
+    return tmp_path, folder, rows
+
+
+def test_strict_annotation_validation_explains_unsupported_protocol(annotation_source):
+    workspace, _, _ = annotation_source
+    with pytest.raises(ValueError, match="Unsupported native action IDs.*legacy"):
+        read_train_groups(workspace)
+
+
+def test_partial_annotation_validation_excludes_all_instructions_of_bad_trajectory(annotation_source):
+    workspace, _, _ = annotation_source
+    rejected = []
+    groups = read_train_groups(workspace, allow_partial=True, rejected=rejected)
+    assert set(groups) == {"good"}
+    assert groups["good"]["episode"]["actions"] == [4, 0]
+    assert rejected[0]["stage"] == "annotation"
+    assert rejected[0]["trajectory_id"] == "bad"
+    assert rejected[0]["episode_ids"] == ["sibling", "legacy"]
+
+
+@pytest.mark.parametrize("problem", ["duplicate", "unsafe", "leakage"])
+def test_partial_mode_does_not_bypass_id_or_split_safety(annotation_source, problem):
+    workspace, folder, rows = annotation_source
+    if problem == "duplicate":
+        rows[1]["episode_id"] = rows[0]["episode_id"]
+    elif problem == "unsafe":
+        rows[1]["trajectory_id"] = "../escape"
+    else:
+        (folder / "val_seen.json").write_text(json.dumps({"episodes": [rows[-1]]}))
+    (folder / "train.json").write_text(json.dumps({"episodes": rows}))
+    with pytest.raises(ValueError, match="duplicate|Unsafe|overlap"):
+        read_train_groups(workspace, allow_partial=True, rejected=[])
+
+
+@pytest.mark.parametrize("invalid", [None, "missing", "black", "annotation"])
 def test_export_trusted_rgb_cache_preserves_native_step_keys(tmp_path, monkeypatch, invalid):
     import lmdb
 
@@ -235,7 +294,7 @@ def test_export_trusted_rgb_cache_preserves_native_step_keys(tmp_path, monkeypat
                 "trajectory_id": f"t{index}",
                 "episode_id": f"e{index}",
                 "scene_id": 1,
-                "actions": [4, 0],
+                "actions": [9 if invalid == "annotation" and index == 3 else 4, 0],
                 "reference_path": [[0, 0, 0, 0, 0, 0], [0, 0, -2, 0, 0, 0]],
                 "start_position": [0, 0, 0],
                 "start_rotation": [1, 0, 0, 0],
@@ -278,8 +337,11 @@ def test_export_trusted_rgb_cache_preserves_native_step_keys(tmp_path, monkeypat
     assert payload["metadata"]["source_split"] == "train"
     coverage = json.loads((output / "coverage.json").read_text())
     assert coverage["selected_complete_trajectories"] == 3
+    assert coverage["available_train_trajectories"] == count
+    assert coverage["annotation_rejected_trajectories"] == int(invalid == "annotation")
     assert len(coverage["rejected_trajectories"]) == int(invalid is not None)
     if invalid:
         assert coverage["rejected_trajectories"][0]["trajectory_id"] == "t3"
+        assert coverage["rejected_trajectories"][0]["stage"] == ("annotation" if invalid == "annotation" else "rgb")
     assert (output / "statistics.json").is_file()
     assert Image.open(output / "frames/t0/000001.png").getpixel((0, 0)) == (21, 21, 21)

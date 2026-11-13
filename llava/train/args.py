@@ -110,6 +110,13 @@ class TrainingArguments(transformers.TrainingArguments):
     fail_on_nonfinite: bool = field(
         default=True, metadata={"help": "Abort on non-finite forward values, gradients, or updated parameters."}
     )
+    nonfinite_check_mode: str = field(
+        default="strict",
+        metadata={
+            "help": "strict checks each microbatch; step checks before each optimizer update (FP32/BF16 DDP).",
+            "choices": ["strict", "step"],
+        },
+    )
     model_max_length: int = field(
         default=512,
         metadata={"help": "Maximum sequence length. Sequences will be right padded (and possibly truncated)."},

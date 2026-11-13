@@ -597,6 +597,8 @@ class _SplitResumeBatchStateCallback(TrainerCallback):
         self.trainer = weakref.proxy(trainer)
 
     def on_train_begin(self, args, state, control, **kwargs):
+        self.trainer._pending_numerical_checks.clear()
+        self.trainer._numerical_update_checked = False
         if self.trainer._resuming_split_checkpoint:
             state.train_batch_size = self.trainer._train_batch_size
 
@@ -605,6 +607,20 @@ class LLaVATrainer(Trainer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._numerical_checks = {}
+        self._pending_numerical_checks = {}
+        self._defer_numerical_checks = False
+        self._numerical_update_checked = False
+        self._numerical_optimizer = None
+        self._numerical_optimizer_hook = None
+        mode = getattr(self.args, "nonfinite_check_mode", "strict")
+        if mode not in ("strict", "step"):
+            raise ValueError("nonfinite_check_mode must be strict or step")
+        self._step_numerical_checks = getattr(self.args, "fail_on_nonfinite", False) and mode == "step"
+        if self._step_numerical_checks and (
+            self.is_deepspeed_enabled or self.is_fsdp_enabled or self.args.fp16 or self.use_apex
+            or is_sagemaker_mp_enabled()
+        ):
+            raise ValueError("Step non-finite checks support FP32/BF16 DDP/CPU training; use strict for other backends")
         self._last_grad_norm = None
         self._numerical_hook_handles = []
         self._resuming_split_checkpoint = False
@@ -618,8 +634,66 @@ class LLaVATrainer(Trainer):
                 if module is not None:
                     def record_finiteness(module, inputs, output, stage=name):
                         if torch.is_tensor(output):
-                            self._numerical_checks[stage] = torch.isfinite(output.detach()).all()
+                            status = {stage: torch.isfinite(output.detach()).all()}
+                            if self._defer_numerical_checks:
+                                self._merge_pending_checks(status)
+                            else:
+                                self._numerical_checks.update(status)
                     self._numerical_hook_handles.append(module.register_forward_hook(record_finiteness))
+        if self._step_numerical_checks:
+            original_clip = self.accelerator.clip_grad_norm_
+            trainer_ref = weakref.proxy(self)
+
+            def checked_clip(*args, **kwargs):
+                norm = original_clip(*args, **kwargs)
+                trainer_ref._finish_step_checks(norm)
+                return norm
+
+            self.accelerator.clip_grad_norm_ = checked_clip
+            if self.optimizer is not None:
+                self._install_numerical_optimizer_hook()
+
+    def _merge_pending_checks(self, checks):
+        for name, status in checks.items():
+            previous = self._pending_numerical_checks.get(name)
+            self._pending_numerical_checks[name] = status.detach() if previous is None else previous & status.detach()
+
+    def _finish_step_checks(self, total_norm=None):
+        """Coordinate once at the update boundary, including short accumulation windows."""
+        if self._numerical_update_checked:
+            return
+        if total_norm is None:
+            # Fallback for max_grad_norm=0 or clipping paths outside Accelerate.
+            norm = check_gradient_norm(
+                self.model, self.args.device, self.state.global_step, checks=self._pending_numerical_checks
+            )
+        else:
+            norm = torch.as_tensor(total_norm, device=self.args.device).detach()
+            checks = {**self._pending_numerical_checks, "gradient_total_norm": torch.isfinite(norm).all()}
+            require_finite(checks, self.args.device, f"accumulation before optimizer step {self.state.global_step}")
+        self._last_grad_norm = norm
+        self._pending_numerical_checks.clear()
+        self._numerical_update_checked = True
+
+    def _install_numerical_optimizer_hook(self):
+        if not self._step_numerical_checks:
+            return
+        optimizer = self.optimizer
+        while hasattr(optimizer, "optimizer"):
+            optimizer = optimizer.optimizer
+        if optimizer is self._numerical_optimizer:
+            return
+        if not isinstance(optimizer, torch.optim.Optimizer) or not hasattr(optimizer, "register_step_pre_hook"):
+            raise ValueError("Step non-finite checks require a PyTorch optimizer with step pre-hooks")
+        if self._numerical_optimizer_hook is not None:
+            self._numerical_optimizer_hook.remove()
+        trainer_ref = weakref.proxy(self)
+
+        def before_update(optimizer, args, kwargs):
+            trainer_ref._finish_step_checks()
+
+        self._numerical_optimizer_hook = optimizer.register_step_pre_hook(before_update)
+        self._numerical_optimizer = optimizer
 
     def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
         self._resuming_split_checkpoint = False
@@ -705,23 +779,35 @@ class LLaVATrainer(Trainer):
         checking = getattr(self.args, "fail_on_nonfinite", False)
         if checking:
             self._numerical_checks.clear()
-            check_named_tensors(
-                ((name, inputs[name]) for name in ("images", "history_images") if torch.is_tensor(inputs.get(name))),
-                self.args.device,
-                f"input preparation at step {self.state.global_step}",
-            )
+            values = [(name, inputs[name]) for name in ("images", "history_images") if torch.is_tensor(inputs.get(name))]
+            if self._defer_numerical_checks:
+                self._merge_pending_checks({f"input:{name}": torch.isfinite(value.detach()).all() for name, value in values})
+            else:
+                check_named_tensors(values, self.args.device, f"input preparation at step {self.state.global_step}")
         loss, outputs = super().compute_loss(model, inputs, return_outputs=True, **kwargs)
         if checking:
             self._numerical_checks["loss"] = torch.isfinite(loss.detach()).all()
             logits = outputs.get("logits") if isinstance(outputs, dict) else getattr(outputs, "logits", None)
             if torch.is_tensor(logits):
                 self._numerical_checks["logits"] = torch.isfinite(logits.detach()).all()
-            require_finite(self._numerical_checks, loss.device, f"forward at step {self.state.global_step}")
+            if self._defer_numerical_checks:
+                self._merge_pending_checks(self._numerical_checks)
+            else:
+                require_finite(self._numerical_checks, loss.device, f"forward at step {self.state.global_step}")
         return (loss, outputs) if return_outputs else loss
 
     def training_step(self, model, inputs, *args, **kwargs):
-        loss = super().training_step(model, inputs, *args, **kwargs)
-        if getattr(self.args, "fail_on_nonfinite", False) and not self.is_deepspeed_enabled:
+        self._numerical_update_checked = False
+        self._defer_numerical_checks = self._step_numerical_checks
+        try:
+            loss = super().training_step(model, inputs, *args, **kwargs)
+        finally:
+            self._defer_numerical_checks = False
+        if (
+            getattr(self.args, "fail_on_nonfinite", False)
+            and not self.is_deepspeed_enabled
+            and not self._step_numerical_checks
+        ):
             # This runs before Trainer clips gradients or calls optimizer.step,
             # including accumulation microsteps with finite loss but bad grads.
             self._last_grad_norm = check_gradient_norm(model, self.args.device, self.state.global_step)
@@ -896,6 +982,7 @@ class LLaVATrainer(Trainer):
                             logger.debug(f"bitsandbytes: will optimize {module} in fp32")
                     logger.info(f"skipped: {skipped/2**20}M params")
 
+        self._install_numerical_optimizer_hook()
         return self.optimizer
 
     def save_model(self, output_dir: Optional[str] = None, _internal_call: bool = False):

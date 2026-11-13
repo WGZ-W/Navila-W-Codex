@@ -38,6 +38,53 @@ def validate_partitions(train, dev):
         raise ValueError("Train/dev manifests have incompatible provenance")
 
 
+def validate_complete_coverage(train, dev):
+    """Require the complete compatible source cohort for a formal baseline."""
+    from llava.data.airvln_prepare import digest
+
+    validate_partitions(train, dev)
+    coverage = train.meta.get("coverage", {})
+    rows = train.trajectories + dev.trajectories
+    ids = {row["trajectory_id"] for row in rows}
+    if (
+        coverage != dev.meta.get("coverage", {})
+        or coverage.get("complete") is not True
+        or coverage.get("eligible_trajectories") != len(ids)
+        or coverage.get("selected_trajectories") != len(ids)
+        or coverage.get("eligible_ids_sha256") != digest(sorted(ids))
+        or len(ids) != len(rows)
+    ):
+        raise ValueError(
+            "Formal AirVLN training requires complete compatible train coverage. "
+            "Prepare with --require-complete and fill missing frames; do not use smoke8 or a partial RGB subset."
+        )
+
+
+def validate_collected_coverage(train, dev):
+    """Accept an audited cache-only snapshot even when source coverage is partial."""
+    from llava.data.airvln_prepare import digest
+
+    validate_partitions(train, dev)
+    coverage = train.meta.get("coverage", {})
+    rows = train.trajectories + dev.trajectories
+    ids = {row["trajectory_id"] for row in rows}
+    eligible = coverage.get("eligible_trajectories")
+    if (
+        coverage != dev.meta.get("coverage", {})
+        or coverage.get("preparation_policy") != "collected_only"
+        or not isinstance(eligible, int)
+        or eligible < len(ids)
+        or coverage.get("scanned_eligible_trajectories") != eligible
+        or coverage.get("selected_trajectories") != len(ids)
+        or coverage.get("selected_ids_sha256") != digest(sorted(ids))
+        or len(ids) != len(rows)
+    ):
+        raise ValueError(
+            "Formal AirVLN training requires an audited collected-data snapshot. "
+            "Run prepare_airvln_full_training.sh to scan all existing caches; missing trajectories may be excluded."
+        )
+
+
 class AirVLNActionDataset(Dataset):
     def __init__(self, data_path, image_folder, tokenizer, data_args, training_args=None):
         self.path = Path(data_path).resolve()

@@ -15,7 +15,9 @@ def environment(tmp_path):
     binary.mkdir()
     for name in ("python", "torchrun"):
         target = binary / name
-        target.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+        target.write_text(
+            f'#!/bin/bash\nprintf "tool={name} complete=%s collected=%s\\n" "$AIRVLN_REQUIRE_COMPLETE_DATA" "$AIRVLN_REQUIRE_COLLECTED_DATA"\nprintf "%s\\n" "$@"\n'
+        )
         target.chmod(0o755)
     env = dict(os.environ)
     for key in tuple(env):
@@ -26,15 +28,24 @@ def environment(tmp_path):
             "MAX_STEPS",
             "SAVE_STEPS",
             "SAVE_TOTAL_LIMIT",
+            "CUDA_VISIBLE_DEVICES",
+            "TRAIN_BUDGET_MODE",
+            "NUM_TRAIN_EPOCHS",
+            "WARMUP_STEPS",
+            "WARMUP_RATIO",
+            "NONFINITE_CHECK_MODE",
+            "GRADIENT_CHECKPOINTING",
+            "DATALOADER_NUM_WORKERS",
         ):
             env.pop(key)
     env.update(PATH=f"{binary}:{env['PATH']}", OUTPUT_DIR=str(tmp_path / "output"))
     return env
 
 
-def launch(env, *options):
+def launch(env, *options, formal=False):
+    script = "airvln_full_instruction_formal.sh" if formal else "airvln_full_instruction.sh"
     return subprocess.run(
-        ["bash", str(ROOT / "scripts/train/airvln_full_instruction.sh"), *options],
+        ["bash", str(ROOT / "scripts/train" / script), *options],
         env=env,
         capture_output=True,
         text=True,
@@ -67,7 +78,7 @@ def test_frozen_mode_and_existing_run_guard(environment):
     assert result.returncode == 0 and "--lora_enable\nFalse" in result.stdout
     (Path(environment["OUTPUT_DIR"]) / "checkpoint-100").mkdir()
     result = launch(environment)
-    assert result.returncode != 0 and "ALLOW_AUTO_RESUME=1" in result.stderr
+    assert result.returncode != 0 and "ALLOW_AUTO_RESUME=1" in result.stdout
     environment["ALLOW_AUTO_RESUME"] = "1"
     assert launch(environment).returncode == 0
 
@@ -75,4 +86,116 @@ def test_frozen_mode_and_existing_run_guard(environment):
 def test_invalid_mode_fails_before_launch(environment):
     environment["TRAIN_MODE"] = "full"
     result = launch(environment)
-    assert result.returncode != 0 and "TRAIN_MODE must be lora or frozen" in result.stderr
+    assert result.returncode != 0 and "TRAIN_MODE must be lora or frozen" in result.stdout
+
+
+@pytest.mark.parametrize("devices,workers", [("0", 1), ("1,2,3", 3), ("GPU-abcdef,GPU-123456", 2)])
+def test_default_worker_count_follows_visible_devices(environment, devices, workers):
+    environment["CUDA_VISIBLE_DEVICES"] = devices
+    result = launch(environment)
+    assert result.returncode == 0, result.stdout
+    assert f"--nproc_per_node={workers}" in result.stdout
+
+
+def test_inherited_four_worker_count_is_rejected_and_logged_before_preflight(environment):
+    environment.update(CUDA_VISIBLE_DEVICES="0", GPUS_PER_NODE="4")
+    result = launch(environment)
+    assert result.returncode != 0
+    assert "GPUS_PER_NODE=4 exceeds 1 visible GPU(s)" in result.stdout
+    assert "tool=python" not in result.stdout and "tool=torchrun" not in result.stdout
+    logs = list((Path(environment["OUTPUT_DIR"]) / "logs").glob("train-*.log"))
+    assert len(logs) == 1
+    assert "CUDA_VISIBLE_DEVICES=0" in logs[0].read_text()
+    assert "GPUS_PER_NODE=4 exceeds 1 visible GPU(s)" in logs[0].read_text()
+
+
+@pytest.mark.parametrize("devices", ["", "-1", "0,0", "0,", ",0", "0,,1", "0, 1", "0,invalid"])
+def test_invalid_device_selection_fails_before_preflight(environment, devices):
+    environment["CUDA_VISIBLE_DEVICES"] = devices
+    result = launch(environment)
+    assert result.returncode != 0 and "CUDA_VISIBLE_DEVICES must list distinct" in result.stdout
+    assert "tool=python" not in result.stdout and "tool=torchrun" not in result.stdout
+
+
+def test_data_preflight_errors_are_logged_and_block_training(environment):
+    binary = Path(environment["PATH"].split(os.pathsep)[0]) / "python"
+    binary.write_text('#!/bin/bash\necho "test preflight failure" >&2\nexit 7\n')
+    result = launch(environment)
+    assert result.returncode == 7
+    assert "tool=torchrun" not in result.stdout
+    logs = list((Path(environment["OUTPUT_DIR"]) / "logs").glob("train-*.log"))
+    assert "test preflight failure" in logs[0].read_text()
+
+
+def test_formal_profile_uses_collected_snapshot_and_full_epochs(environment):
+    environment["AIRVLN_REQUIRE_COMPLETE_DATA"] = "1"
+    result = launch(environment, formal=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "tool=python complete=0 collected=1" in result.stdout
+    assert "--max_steps\n-1" in result.stdout and "--num_train_epochs\n3" in result.stdout
+    assert "--nproc_per_node=3" in result.stdout and "--lora_enable\nTrue" in result.stdout
+    assert "--save_steps\n1000" in result.stdout and "--save_total_limit\n0" in result.stdout
+    assert "--nonfinite_check_mode\nstep" in result.stdout
+    assert "--warmup_steps\n200" in result.stdout and "--warmup_ratio\n0" in result.stdout
+
+
+def test_formal_profile_rejects_inherited_smoke_budget(environment):
+    environment["MAX_STEPS"] = "200"
+    result = launch(environment, formal=True)
+    assert result.returncode != 0 and "Complete epochs" in result.stderr
+    assert "tool=torchrun" not in result.stdout
+
+
+def test_formal_step_budget_and_performance_overrides(environment):
+    environment.update(
+        TRAIN_BUDGET_MODE="steps",
+        MAX_STEPS="500",
+        WARMUP_STEPS="20",
+        NONFINITE_CHECK_MODE="strict",
+        DATALOADER_NUM_WORKERS="2",
+        GRADIENT_CHECKPOINTING="False",
+    )
+    result = launch(environment, formal=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for setting in (
+        "--max_steps\n500",
+        "--warmup_steps\n20",
+        "--nonfinite_check_mode\nstrict",
+        "--dataloader_num_workers\n2",
+        "--gradient_checkpointing\nFalse",
+    ):
+        assert setting in result.stdout
+
+
+@pytest.mark.parametrize(
+    "overrides,message",
+    [
+        ({"TRAIN_BUDGET_MODE": "typo"}, "TRAIN_BUDGET_MODE must be"),
+        ({"TRAIN_BUDGET_MODE": "steps", "MAX_STEPS": "-1"}, "positive integer MAX_STEPS"),
+        ({"TRAIN_BUDGET_MODE": "steps", "MAX_STEPS": "200"}, "smaller than the step budget"),
+        ({"WARMUP_STEPS": "bad"}, "WARMUP_STEPS must be"),
+    ],
+)
+def test_formal_invalid_budgets_fail_before_preflight(environment, overrides, message):
+    environment.update(overrides)
+    result = launch(environment, formal=True)
+    assert result.returncode != 0 and message in result.stderr
+    assert "tool=python" not in result.stdout and "tool=torchrun" not in result.stdout
+
+
+def test_formal_data_preparation_wrapper_logs_and_stays_cache_only(environment, tmp_path):
+    environment["AIRVLN_PREPARE_LOG_DIR"] = str(tmp_path / "prepare_logs")
+    environment["AIRVLN_PREPARED_ROOT"] = str(tmp_path / "full_data")
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts/navigation/prepare_airvln_full_training.sh")],
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    for option in ("--collected-only", "--allow-partial", "--episode-cache-root"):
+        assert option in result.stdout
+    assert "--collect-missing" not in result.stdout and "--require-complete" not in result.stdout
+    assert str(tmp_path / "full_data") in result.stdout
+    logs = list((tmp_path / "prepare_logs").glob("*.log"))
+    assert len(logs) == 1 and "--collected-only" in logs[0].read_text()
