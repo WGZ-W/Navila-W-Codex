@@ -121,6 +121,70 @@ episode counts, SR, OSR, NE, nDTW, SDTW and path length. Per-step records distin
 policy decisions, suppressed STOPs and native primitives. Errors/interruption
 save a partial summary and exit nonzero; they do not claim a completed baseline.
 
+## Recover sensor failures and resume a partial evaluation
+
+The evaluator retries simulator failures once by default (`--episode-retries 1`).
+Each retry closes/rebuilds the scene and restarts the affected episode, resetting
+history and the completion controller. Exhausted episodes are recorded in
+`failures.jsonl`; other episodes continue. Three consecutive exhausted episodes
+stop the run (`--max-consecutive-episode-errors 3`). Policy exceptions, CUDA OOMs
+and interruptions stop immediately, preserving completed samples.
+
+RGB and depth are validated separately. A black reset frame is retried; valid RGB
+with native depth collision evidence still terminates normally and records
+`initial_collision`. After movement, repeated valid depth collision evidence can
+terminate an episode even when RGB is black. The native threshold remains depth
+`<0.004` in more than 10% of pixels; black RGB alone never establishes collision.
+Invalid terminal RGB is never used for another policy decision. Ending at a step
+limit refreshes metrics without requesting another image at the unchanged pose.
+
+`observation_errors.jsonl` records sensor shapes/dtypes, validity, finite/near-depth
+fractions, episode, pose, action, phase and elapsed wait. Up to 16 compressed raw
+sensor snapshots per run are saved under `observation_errors/`
+(`--max-error-snapshots 0` disables snapshots). `primitive_attempt` events record
+actions before the post-action observation, including when that observation
+fails. `--frame-timeout` bounds observation retries; an in-flight native RPC can
+extend elapsed time beyond that value, but its socket timeout and image retries
+are also bounded. Legacy `--frame-timeout 0` disables the guarded reader.
+
+Reuse the 648 completed tasks from the interrupted checkpoint-19000 val_seen run:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 NAVILA_EVAL_DEVICE=cuda:0 \
+NAVILA_MODEL_PATH=./checkpoints/navila-airvln-collected-lora-fresh/checkpoint-19000 \
+AIRVLN_SPLIT=val_seen \
+AIRVLN_CONSOLE_LOG_DIR=/mnt/sdb/weiguanzhao/airvln_eval/console \
+AIRVLN_OUTPUT_ROOT=/mnt/sdb/weiguanzhao/airvln_eval/runs \
+bash scripts/navigation/eval_airvln_7600.sh \
+  --instruction-mode full --episodes -1 --episode-retries 1 --frame-timeout 30 \
+  --resume-from ./logs/airvln/7600-20261114-134311-8zv_l7xh
+```
+
+Keep the dedicated simulator server running. No new model training is needed.
+`--resume-from` imports completed samples into a **new** output directory and
+leaves the old run untouched; subsequent resumptions should reference the newest
+output. Tasks without completed samples, including exhausted errors, are rerun
+from their initial pose. This is episode-level recovery, not mid-episode/RNG
+state restoration. Old step/debug logs remain in the source directory; new step
+events include an attempt number and retry image diagnostics use separate folders.
+
+Recovery validates the split, selection, seed, instructions, action/history/RGB
+settings and evaluation budgets. New runs additionally fingerprint the selected
+episode data, checkpoint inference artifacts, and hierarchical completion/cache
+inputs. Checkpoint copies can move disks when their fingerprint matches. Legacy
+runs lack historical fingerprints: their saved configuration and completed sample
+identities are checked, and relocating their checkpoint requires keeping the old
+checkpoint readable for comparison. No historical content hash can be recovered
+after the original files have been changed/deleted. Preserve the LoRA base path.
+
+Summary files are updated atomically after completed/exhausted episodes.
+`coverage`, `pending_episodes`, `failed_episode_ids` and `resumed_episodes` expose
+progress. Existing SR/OSR/NE fields describe completed episodes only;
+`success_rate_over_expected` treats pending tasks as zero successes and is a
+conservative lower bound, not a completed benchmark. Unresolved episodes retain
+`status: partial` and exit code 1. Imported results retain the original sensor
+handling; use a fresh full run for a uniform benchmark of the updated reader.
+
 Baseline integration was verified with CPU mocks only. Run the smoke test before
 reporting simulator/model integration results.
 

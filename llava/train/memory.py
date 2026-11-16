@@ -19,8 +19,13 @@ class TrainingMemoryCallback(TrainerCallback):
         if optimizer is not None:
             details["optimizer_tensor_bytes"] = payload_bytes(optimizer.state)
         if args.device.type == "cuda":
+            if os.environ.get("OPENFLY_BENCHMARK_SYNC") == "1":
+                # Opt-in timing fence for controlled short runs only.
+                torch.cuda.synchronize(args.device)
             details["gpu_allocated_bytes"] = torch.cuda.memory_allocated(args.device)
             details["gpu_reserved_bytes"] = torch.cuda.memory_reserved(args.device)
+            details["gpu_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(args.device)
+            details["gpu_peak_reserved_bytes"] = torch.cuda.max_memory_reserved(args.device)
         row = record_memory(stage, global_step=state.global_step, **details)
         if row is not None:
             print(

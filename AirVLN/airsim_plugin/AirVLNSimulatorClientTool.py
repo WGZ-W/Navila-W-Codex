@@ -120,7 +120,7 @@ class AirVLNSimulatorClientTool:
         self._closeConnection()
 
         def _run_command(index, socket_client: msgpackrpc.Client):
-            logger.info(f'Failed to open scenes, machine {index}: {socket_client.address._host}:{socket_client.address._port}')
+            logger.info(f'Requesting scene startup, machine {index}: {socket_client.address._host}:{socket_client.address._port}')
             result = socket_client.call('reopen_scenes', socket_client.address._host, self.machines_info[index]['open_scenes'])
 
             if result[0] == False:
@@ -142,7 +142,7 @@ class AirVLNSimulatorClientTool:
                 else:
                     self.airsim_clients[index][i] = airsim.VehicleClient(ip=ip, port=port, timeout_value=airsim_timeout)
 
-            logger.info(f'Failed to open scenes, machine {index}: {socket_client.address._host}:{socket_client.address._port}')
+            logger.info(f'Scene startup RPC completed, machine {index}: {socket_client.address._host}:{socket_client.address._port}')
             return
 
         threads = []
@@ -170,7 +170,9 @@ class AirVLNSimulatorClientTool:
         self._confirmConnection()
         self._closeSocketConnection()
 
-    def getImageResponses(self, get_rgb=True, get_depth=True):
+    def getImageResponses(self, get_rgb=True, get_depth=True, max_attempts=21, allow_constant_depth=False):
+        if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+            raise ValueError('max_attempts must be a positive integer')
 
         def _getImages(airsim_client: airsim.VehicleClient, scen_id, get_rgb, get_depth):
             if airsim_client is None:
@@ -245,7 +247,7 @@ class AirVLNSimulatorClientTool:
                         logger.error('time_sleep_cnt: {}'.format(time_sleep_cnt))
                         time.sleep(1)
 
-                    if time_sleep_cnt > 20:
+                    if time_sleep_cnt >= max_attempts:
                         raise Exception('Failed to retrieve image')
 
             else:
@@ -285,7 +287,7 @@ class AirVLNSimulatorClientTool:
                             assert response_depth.height == args.Image_Height_DEPTH and response_depth.width == args.Image_Width_DEPTH, 'Failed to retrieve DEPTH image'
 
                             depth_img_in_meters = airsim.list_to_2d_float_array(response_depth.image_data_float, response_depth.width, response_depth.height)
-                            if depth_img_in_meters.min() < 1e4:
+                            if not allow_constant_depth and depth_img_in_meters.min() < 1e4:
                                 assert not (depth_img_in_meters.flatten()[0] == depth_img_in_meters).all(), 'Failed to retrieve DEPTH image'
                             depth_img_in_meters = depth_img_in_meters.reshape(response_depth.height, response_depth.width, 1)
 
@@ -301,7 +303,7 @@ class AirVLNSimulatorClientTool:
                         logger.error('time_sleep_cnt: {}'.format(time_sleep_cnt))
                         time.sleep(1)
 
-                    if time_sleep_cnt > 20:
+                    if time_sleep_cnt >= max_attempts:
                         raise Exception('Failed to retrieve image')
 
             # Tip: If you are using AirVLN code for the first time, please confirm that the

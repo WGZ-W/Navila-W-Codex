@@ -268,6 +268,7 @@ def evaluate_episode(
                 queue.extend(primitives)
         native_action = queue.popleft()
         native_actions.append(native_action)
+        emit({"kind": "primitive_attempt", "native_step": len(native_actions), "action_id": native_action})
         observation, done, info = environment.step(native_action)
         if diagnostics is not None:
             diagnostics.observe(

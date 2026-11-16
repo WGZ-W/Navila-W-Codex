@@ -867,14 +867,15 @@ def train():
     train_result = trainer.train(resume_from_checkpoint=resume_path if resume_from_checkpoint else None)
     if model_args.navigation_action_space == "airvln":
         trainer.save_metrics("train", train_result.metrics)
-        trainer.save_metrics("eval", trainer.evaluate())
-        count = min(len(trainer.train_dataset), data_args.airvln_train_probe_samples)
-        if count > 0:
-            from torch.utils.data import Subset
+        if training_args.do_eval:
+            trainer.save_metrics("eval", trainer.evaluate())
+            count = min(len(trainer.train_dataset), data_args.airvln_train_probe_samples)
+            if count > 0:
+                from torch.utils.data import Subset
 
-            indices = [round(i * (len(trainer.train_dataset) - 1) / max(1, count - 1)) for i in range(count)]
-            metrics = trainer.evaluate(Subset(trainer.train_dataset, indices), metric_key_prefix="train_probe")
-            trainer.save_metrics("train_probe", metrics)
+                indices = [round(i * (len(trainer.train_dataset) - 1) / max(1, count - 1)) for i in range(count)]
+                metrics = trainer.evaluate(Subset(trainer.train_dataset, indices), metric_key_prefix="train_probe")
+                trainer.save_metrics("train_probe", metrics)
 
     if training_args.debug_e2e:
         exit()

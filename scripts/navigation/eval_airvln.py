@@ -2,8 +2,10 @@
 """Evaluate a frozen NaVILA checkpoint with native AirVLN actions and metrics."""
 
 import argparse
+import hashlib
 import importlib.util
 import json
+import math
 import os
 import sys
 import tempfile
@@ -50,6 +52,14 @@ def arguments():
     parser.add_argument("--rgb-order", choices=["auto", "RGB", "BGR"], default="auto")
     parser.add_argument("--history-mode", choices=["auto", "recent", "igks", "none"], default="auto")
     parser.add_argument("--frame-timeout", type=float, default=10.0)
+    parser.add_argument("--episode-retries", type=int, default=1, help="Scene rebuild/retries after simulator errors")
+    parser.add_argument("--max-consecutive-episode-errors", type=int, default=3)
+    parser.add_argument(
+        "--max-error-snapshots", type=int, default=16, help="Run-wide cap on saved invalid sensor arrays"
+    )
+    parser.add_argument(
+        "--resume-from", type=Path, help="Import completed episodes from an earlier run into a new output"
+    )
     parser.add_argument(
         "--debug-images", action="store_true", help="Save actual vision/history inputs and bounded image comparisons"
     )
@@ -75,6 +85,9 @@ def arguments():
         or args.debug_max_frames <= 0
         or args.episodes == 0
         or args.episodes < -1
+        or args.episode_retries < 0
+        or args.max_consecutive_episode_errors <= 0
+        or args.max_error_snapshots < 0
     ):
         parser.error("Budgets must be positive; episodes must be -1 or positive")
     if args.instruction_mode == "full" and args.stop_on_final_entry:
@@ -98,11 +111,15 @@ def arguments():
         args.history_mode = checkpoint_config.get("navigation_history", "igks")
     if args.disable_igks:
         args.history_mode = "none"
-    if args.frame_timeout < 0:
-        parser.error("frame-timeout must be nonnegative")
+    if not math.isfinite(args.frame_timeout) or args.frame_timeout < 0:
+        parser.error("frame-timeout must be finite and nonnegative")
     args.decompositions = (
         (args.decompositions or ROOT / "data/airvln/decompositions" / args.split).expanduser().resolve()
     )
+    if args.resume_from is not None:
+        args.resume_from = args.resume_from.expanduser().resolve()
+        if args.output_dir is not None and args.output_dir.expanduser().resolve() == args.resume_from:
+            parser.error("--resume-from and --output-dir must differ; preserve the original run")
     return args
 
 
@@ -112,6 +129,8 @@ def preflight(args):
     episodes = read_episodes(args.workspace, args.split, args.episodes)
     errors = []
     required = [args.checkpoint / "config.json", args.airvln_root / "src/vlnce_src/env.py"]
+    if getattr(args, "resume_from", None) is not None:
+        required += [args.resume_from / "config.json", args.resume_from / "samples.jsonl"]
     if args.instruction_mode == "subgoals":
         required.append(args.completion_checkpoint)
     for path in required:
@@ -186,16 +205,11 @@ def main():
     from llava.navigation import DillmStyleMFDClassifier, LearnedCompletionController, SubgoalCompletionClassifier
     from llava.navigation.airvln import RecentHistorySelector, episode_decomposition, evaluate_episode
     from llava.navigation.airvln_environment import create_environment
+    from llava.navigation.airvln_observations import ObservationDiagnostics
+    from llava.navigation.airvln_progress import EvaluationProgress, checkpoint_digest, json_digest, load_completed
     from llava.navigation.image_diagnostics import ImageInputRecorder
     from llava.navigation.subgoal_scorer import SigLIPSubgoalScorer
 
-    if args.output_dir is not None:
-        output = args.output_dir.expanduser().resolve()
-        output.mkdir(parents=True, exist_ok=False)
-    else:
-        parent = ROOT / "logs/airvln"
-        parent.mkdir(parents=True, exist_ok=True)
-        output = Path(tempfile.mkdtemp(prefix=time.strftime("7600-%Y%m%d-%H%M%S-"), dir=parent))
     metadata = {name: str(value) if isinstance(value, Path) else value for name, value in vars(args).items()}
     metadata.update(
         action_protocol="native AirVLN; long forward expands to 2/3 primitives",
@@ -203,16 +217,49 @@ def main():
         weights_updated=False,
         completion_clock="elapsed native primitives; one observation per executed state/subgoal",
     )
-    (output / "config.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    try:
+        metadata["episodes_sha256"] = json_digest(episodes)
+        metadata["checkpoint_sha256"] = checkpoint_digest(args.checkpoint)
+        metadata["model_resources"] = {
+            name: os.environ[name]
+            for name in sorted(os.environ)
+            if name.startswith(("IGKS_", "SUBGOAL_")) and name.endswith(("PATH", "MODEL"))
+        }
+        if args.instruction_mode == "subgoals":
+            metadata["completion_sha256"] = hashlib.sha256(args.completion_checkpoint.read_bytes()).hexdigest()
+            metadata["decompositions_sha256"] = json_digest(
+                [
+                    json.loads((args.decompositions / f"{episode['episode_id']}.json").read_text())
+                    for episode in episodes
+                ]
+            )
+        records = load_completed(args.resume_from, metadata, episodes) if args.resume_from else []
+        if args.output_dir is not None:
+            output = args.output_dir.expanduser().resolve()
+            output.mkdir(parents=True, exist_ok=False)
+        else:
+            parent = Path(os.environ.get("AIRVLN_OUTPUT_ROOT", ROOT / "logs/airvln")).expanduser().resolve()
+            parent.mkdir(parents=True, exist_ok=True)
+            output = Path(
+                tempfile.mkdtemp(prefix=f"{args.checkpoint.name}-{time.strftime('%Y%m%d-%H%M%S')}-", dir=parent)
+            )
+        (output / "config.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        progress = EvaluationProgress(output, metadata, episodes, records)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Evaluation recovery/output setup failed: {error}", file=sys.stderr, flush=True)
+        return 1
     print(f"Evaluation output: {output}", flush=True)
+    print(f"Completed episodes restored: {len(records)}; pending: {len(episodes) - len(records)}", flush=True)
+    if len(records) == len(episodes):
+        print(json.dumps(progress.save_summary(), indent=2), flush=True)
+        return 0
     diagnostics = ImageInputRecorder(output / "debug_images", args.debug_max_frames) if args.debug_images else None
+    observation_diagnostics = ObservationDiagnostics(output, args.max_error_snapshots)
     if diagnostics is not None:
         print(f"Image diagnostics: {output / 'debug_images'}", flush=True)
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
-    environment = None
-    records = []
     failure = None
     try:
         _, policy, _, _ = load_pretrained_model(
@@ -258,28 +305,34 @@ def main():
                 if variable in os.environ:
                     setattr(config, field, os.environ[variable])
             selector = IGKSSelector(config)
-        environment = create_environment(
-            args.airvln_root,
-            args.workspace,
-            output,
-            args.split,
-            args.max_steps,
-            args.port,
-            frame_timeout=args.frame_timeout,
-        )
-        with (output / "steps.jsonl").open("w", encoding="utf-8") as events, (output / "samples.jsonl").open(
-            "w", encoding="utf-8"
-        ) as samples:
-            for index, episode in enumerate(episodes, start=1):
-                print(
-                    f"[{index}/{len(episodes)}] scene={episode['scene_id']} episode={episode['episode_id']}", flush=True
-                )
 
+        def environment_factory():
+            return create_environment(
+                args.airvln_root,
+                args.workspace,
+                output,
+                args.split,
+                args.max_steps,
+                args.port,
+                frame_timeout=args.frame_timeout,
+                observation_diagnostics=observation_diagnostics,
+            )
+
+        with (output / "steps.jsonl").open("w", encoding="utf-8") as events:
+
+            def evaluate_task(environment, episode, attempt):
                 def on_event(event):
-                    events.write(json.dumps({"episode_id": str(episode["episode_id"]), **event}) + "\n")
+                    events.write(
+                        json.dumps({"episode_id": str(episode["episode_id"]), "attempt": attempt, **event}) + "\n"
+                    )
                     events.flush()
 
-                result = evaluate_episode(
+                recorder = diagnostics
+                if recorder is not None and attempt > 1:
+                    recorder = ImageInputRecorder(
+                        output / "debug_images" / f"retry-{attempt - 1}", args.debug_max_frames
+                    )
+                return evaluate_episode(
                     environment,
                     policy,
                     controller,
@@ -297,44 +350,28 @@ def main():
                     rgb_order=args.rgb_order,
                     stop_on_final_entry=args.stop_on_final_entry,
                     on_event=on_event,
-                    diagnostics=diagnostics,
+                    diagnostics=recorder,
                 )
-                records.append(result)
-                samples.write(json.dumps(result) + "\n")
-                samples.flush()
-                print(
-                    f"SR={result['success']:.0f} NE={result['distance_to_goal']:.2f} "
-                    f"native_steps={result['native_steps']} stop={result['stop_reason']}",
-                    flush=True,
-                )
+
+            progress.run(
+                environment_factory,
+                evaluate_task,
+                retries=args.episode_retries,
+                max_consecutive_errors=args.max_consecutive_episode_errors,
+            )
     except KeyboardInterrupt:
         failure = "Interrupted"
     except Exception:
         failure = traceback.format_exc()
         print(failure, file=sys.stderr, flush=True)
     finally:
-        if environment is not None:
-            try:
-                environment.close()
-            except Exception:
-                print(traceback.format_exc(), file=sys.stderr)
-        summary = {
-            "status": "complete" if len(records) == len(episodes) and failure is None else "partial",
-            "expected_episodes": len(episodes),
-            "evaluated_episodes": len(records),
-            "error": failure,
-            "config": metadata,
-        }
-        for source, target in (
-            ("success", "success_rate"),
-            ("oracle_success", "oracle_success_rate"),
-            ("distance_to_goal", "mean_navigation_error"),
-            ("ndtw", "mean_ndtw"),
-            ("sdtw", "mean_sdtw"),
-            ("path_length", "mean_path_length"),
-        ):
-            summary[target] = sum(record[source] for record in records) / len(records) if records else None
-        (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        try:
+            summary = progress.save_summary(failure)
+        except OSError as error:
+            summary = progress.summary(failure)
+            summary["status"] = "partial"
+            summary["error"] = f"{failure or ''}\nFailed to save summary: {error}".strip()
+            print(summary["error"], file=sys.stderr, flush=True)
         print(json.dumps(summary, indent=2), flush=True)
     return 0 if summary["status"] == "complete" else 1
 

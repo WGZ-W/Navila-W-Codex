@@ -387,8 +387,8 @@ def test_native_metric_uses_horizontal_distance_and_twenty_metre_threshold():
     assert state.Success["_metric"] == 0
 
 
-@pytest.mark.parametrize("frame_timeout", [0.0, 1.0])
-def test_environment_bridge_executes_native_pose_updates_and_preserves_all_tasks(tmp_path, monkeypatch, frame_timeout):
+@pytest.fixture
+def environment_bridge(tmp_path, monkeypatch):
     from llava.navigation import airvln_environment
 
     class Vector(SimpleNamespace):
@@ -455,11 +455,15 @@ def test_environment_bridge_executes_native_pose_updates_and_preserves_all_tasks
     exec(compile(ast.fix_missing_locations(module), "native_airvln", "exec"), namespace)
 
     class Client:
+        frames = None
+        instances = []
+
         def __init__(self, machines):
             self.closed = False
             self.responses = 0
+            self.instances.append(self)
 
-        def run_call(self):
+        def run_call(self, **kwargs):
             pass
 
         def setPoses(self, **kwargs):
@@ -467,6 +471,8 @@ def test_environment_bridge_executes_native_pose_updates_and_preserves_all_tasks
 
         def getImageResponses(self, **kwargs):
             self.responses += 1
+            if self.frames is not None:
+                return next(self.frames)
             level = 0 if self.responses == 1 else 30
             return [[(np.full((2, 2, 3), level, dtype=np.uint8), np.ones((2, 2, 1)))]]
 
@@ -499,9 +505,20 @@ def test_environment_bridge_executes_native_pose_updates_and_preserves_all_tasks
     monkeypatch.setattr(airvln_environment, "importlib", SimpleNamespace(import_module=modules.__getitem__))
     monkeypatch.setattr(airvln_environment.time, "sleep", lambda delay: None)
     monkeypatch.setattr(sys, "path", list(sys.path))
-    environment = airvln_environment.create_environment(
-        root, tmp_path, tmp_path, "val_unseen", 500, 31000, frame_timeout=frame_timeout
-    )
+
+    def create(frame_timeout=1.0, frames=None, **kwargs):
+        Client.frames = iter(frames) if frames is not None else None
+        return airvln_environment.create_environment(
+            root, tmp_path, tmp_path, "val_unseen", 500, 31000, frame_timeout=frame_timeout, **kwargs
+        )
+
+    return SimpleNamespace(create=create, airsim=airsim, client=Client, module=airvln_environment, output=tmp_path)
+
+
+@pytest.mark.parametrize("frame_timeout", [0.0, 1.0])
+def test_environment_bridge_executes_native_pose_updates_and_preserves_all_tasks(environment_bridge, frame_timeout):
+    environment = environment_bridge.create(frame_timeout=frame_timeout)
+    airsim = environment_bridge.airsim
     episode = {**task(), "start_position": [0, 0, 100], "start_rotation": [1, 0, 0, 0]}
     observation, done, info = environment.reset_episode(episode)
     assert not done and info["distance_to_goal"] == 100
@@ -522,3 +539,76 @@ def test_environment_bridge_executes_native_pose_updates_and_preserves_all_tasks
     client = environment.simulator_tool
     environment.close()
     assert client.closed
+
+
+def sensor_frame(level=30, depth=1.0):
+    return [[(np.full((2, 2, 3), level, dtype=np.uint8), np.full((2, 2, 1), depth))]]
+
+
+def pose_task():
+    return {**task(), "start_position": [0, 0, 100], "start_rotation": [1, 0, 0, 0]}
+
+
+def test_black_reset_is_retried_instead_of_counted_as_collision(environment_bridge):
+    env = environment_bridge.create(frames=[sensor_frame(0, 0), sensor_frame()])
+    observation, done, info = env.reset_episode(pose_task())
+    assert observation["rgb"].any() and not done and not info["is_collisioned"]
+    assert not list(environment_bridge.output.glob("observation_errors.jsonl"))
+
+
+def test_repeated_depth_collision_after_movement_needs_no_valid_rgb_or_further_policy(environment_bridge):
+    frames = [sensor_frame(), sensor_frame(0, 0), sensor_frame(0, 0)]
+    env = environment_bridge.create(frames=frames)
+    policy = Policy([5])
+    result = evaluate_episode(env, policy, None, None, None, pose_task(), None)
+    assert result["stop_reason"] == "collision" and result["native_steps"] == 1
+    assert len(policy.calls) == 1 and not result["observation_rgb_valid"]
+    diagnostic = json.loads((environment_bridge.output / "observation_errors.jsonl").read_text())
+    assert diagnostic["last_action"] == 5 and diagnostic["near_depth_fraction"] == 1
+    assert not diagnostic["initial_collision"]
+
+
+def test_transient_black_depth_collision_is_not_terminal(environment_bridge):
+    env = environment_bridge.create(frames=[sensor_frame(), sensor_frame(0, 0), sensor_frame()])
+    env.reset_episode(pose_task())
+    _, done, info = env.step(5)
+    assert not done and not info["is_collisioned"]
+
+
+def test_valid_rgb_initial_collision_is_reported_without_policy_inference(environment_bridge):
+    env = environment_bridge.create(frames=[sensor_frame(depth=0)])
+    policy = Policy([])
+    result = evaluate_episode(env, policy, None, None, None, pose_task(), None)
+    assert result["initial_collision"] and result["native_steps"] == 0 and not policy.calls
+
+
+def test_observation_timeout_records_post_action_and_sensor_reason(environment_bridge, monkeypatch):
+    from llava.navigation.airvln_observations import AirVLNObservationError
+
+    env = environment_bridge.create(frames=[sensor_frame(), sensor_frame(depth=float("nan"))])
+    env.reset_episode(pose_task())
+    # Deadline, start, then elapsed check: fail after a single invalid read.
+    monkeypatch.setattr(environment_bridge.module.time, "monotonic", iter([0, 0, 2, 2]).__next__)
+    with pytest.raises(AirVLNObservationError, match="after_action.*last_action=5") as raised:
+        env.step(5)
+    assert raised.value.details["action_attempted"]
+    assert raised.value.details["rgb_valid"] and not raised.value.details["depth_valid"]
+    assert raised.value.details["position"][2] == 102
+    assert list((environment_bridge.output / "observation_errors").glob("*.npz"))
+
+
+def test_finish_episode_only_refreshes_terminal_metrics(environment_bridge):
+    env = environment_bridge.create(frames=[sensor_frame()])
+    env.reset_episode(pose_task())
+    reads = env.simulator_tool.responses
+    assert env.finish_episode()["done"]
+    assert env.simulator_tool.responses == reads
+
+
+def test_closed_environment_reopens_same_scene(environment_bridge):
+    env = environment_bridge.create()
+    env.reset_episode(pose_task())
+    old = env.simulator_tool
+    env.close()
+    env.reset_episode(pose_task())
+    assert old.closed and env.simulator_tool is not old

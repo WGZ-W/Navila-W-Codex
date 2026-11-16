@@ -11,12 +11,13 @@ export SUBGOAL_COMPLETION_DEVICE="${SUBGOAL_COMPLETION_DEVICE:-cpu}"
 export SUBGOAL_SIGLIP_DEVICE="${SUBGOAL_SIGLIP_DEVICE:-cpu}"
 export IGKS_DEVICE="${IGKS_DEVICE:-cpu}"
 LOG_DIR="${AIRVLN_CONSOLE_LOG_DIR:-${REPO_ROOT}/logs/airvln/console}"
+CHECKPOINT="${NAVILA_MODEL_PATH:-${REPO_ROOT}/checkpoints/navila-openfly-action-head-offline-fp32-restart/checkpoint-7600}"
 mkdir -p "${LOG_DIR}"
-LOG_FILE="${LOG_DIR}/eval-7600-$(date '+%Y%m%d-%H%M%S')-$$.log"
+LOG_FILE="${LOG_DIR}/eval-$(basename -- "${CHECKPOINT}")-$(date '+%Y%m%d-%H%M%S')-$$.log"
 echo "Console log: ${LOG_FILE}"
 python scripts/navigation/eval_airvln.py \
     --workspace "${AIRVLN_WORKSPACE:-/mnt/sdd/weiguanzhao/AirVLN_ws}" \
-    --checkpoint "${NAVILA_MODEL_PATH:-${REPO_ROOT}/checkpoints/navila-openfly-action-head-offline-fp32-restart/checkpoint-7600}" \
+    --checkpoint "${CHECKPOINT}" \
     --completion-checkpoint "${SUBGOAL_COMPLETION_CHECKPOINT:-${REPO_ROOT}/checkpoints/subgoal_completion/best.pt}" \
     --split "${AIRVLN_SPLIT:-val_unseen}" \
     --port "${AIRVLN_SIM_PORT:-31000}" "$@" 2>&1 | tee "${LOG_FILE}"

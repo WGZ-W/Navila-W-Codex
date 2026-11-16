@@ -54,6 +54,8 @@ class ImageInputRecorder:
             {
                 "native_step": native_step,
                 "rgb_order": rgb_order,
+                "rgb_valid": observation.get("rgb_valid", True),
+                "terminal_rgb_fallback": observation.get("terminal_rgb_fallback", False),
                 "raw": self._array_stats(raw),
                 "policy_rgb": self._array_stats(np.asarray(image)),
                 "note": "raw_as_rgb interprets unmodified channels as RGB; policy_rgb is passed to predict_action. "
