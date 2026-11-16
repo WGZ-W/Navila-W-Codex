@@ -26,6 +26,7 @@ def test_benchmark_isolates_source_and_keeps_global_batch_constant(benchmark, tm
         "MODEL_PATH": "wrong-model",
         "OUTPUT_DIR": "production-output",
         "DATALOADER_NUM_WORKERS": "8",
+        "HISTORY_OUTPUT_GRID_SIZE": "3",
     }
     for batch, accumulation in ((1, 8), (2, 4)):
         env = benchmark["case_environment"](
@@ -35,8 +36,16 @@ def test_benchmark_isolates_source_and_keeps_global_batch_constant(benchmark, tm
         assert env["OUTPUT_DIR"] != "production-output" and env["ALLOW_AUTO_RESUME"] == "0"
         assert env["LORA_R"] == "16" and env["DATALOADER_NUM_WORKERS"] == "0"
         assert "AIRVLN_TRAIN_MANIFEST" not in env
+        assert "HISTORY_OUTPUT_GRID_SIZE" not in env
         assert int(env["PER_DEVICE_TRAIN_BATCH_SIZE"]) * int(env["GRADIENT_ACCUMULATION_STEPS"]) == 8
         assert env["MAX_STEPS"] == "40" and env["OPENFLY_BENCHMARK_SYNC"] == "1"
+
+
+def test_history_comparison_keeps_batch_constant_and_explicitly_selects_grid(benchmark, tmp_path):
+    for grid in (0, 6):
+        env = benchmark["case_environment"]({}, tmp_path, tmp_path / str(grid), ["0"], 40, 1, 8, grid)
+        assert env["HISTORY_OUTPUT_GRID_SIZE"] == str(grid)
+        assert env["PER_DEVICE_TRAIN_BATCH_SIZE"] == "1" and env["GRADIENT_ACCUMULATION_STEPS"] == "8"
 
 
 def test_benchmark_excludes_warmup_and_reports_peak_memory(benchmark, tmp_path):

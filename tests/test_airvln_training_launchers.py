@@ -36,6 +36,7 @@ def environment(tmp_path):
             "NONFINITE_CHECK_MODE",
             "GRADIENT_CHECKPOINTING",
             "DATALOADER_NUM_WORKERS",
+            "HISTORY_OUTPUT_GRID_SIZE",
         ):
             env.pop(key)
     env.update(PATH=f"{binary}:{env['PATH']}", OUTPUT_DIR=str(tmp_path / "output"))
@@ -165,6 +166,17 @@ def test_formal_step_budget_and_performance_overrides(environment):
         "--gradient_checkpointing\nFalse",
     ):
         assert setting in result.stdout
+
+
+def test_history_pooling_is_explicit_and_default_inherits_checkpoint(environment):
+    result = launch(environment)
+    assert result.returncode == 0 and "--history_output_grid_size" not in result.stdout
+    environment["HISTORY_OUTPUT_GRID_SIZE"] = "6"
+    result = launch(environment)
+    assert result.returncode == 0 and "--history_output_grid_size\n6" in result.stdout
+    environment["HISTORY_OUTPUT_GRID_SIZE"] = "-1"
+    result = launch(environment)
+    assert result.returncode != 0 and "HISTORY_OUTPUT_GRID_SIZE must be" in result.stdout
 
 
 @pytest.mark.parametrize(

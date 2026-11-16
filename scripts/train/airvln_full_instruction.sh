@@ -22,6 +22,14 @@ echo "Training log: ${LOG_FILE}"
 echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}; requested GPUS_PER_NODE=${GPUS_PER_NODE-auto}"
 echo "Budget=${TRAIN_BUDGET_MODE:-custom}; epochs=${NUM_TRAIN_EPOCHS:-3}; max_steps=${MAX_STEPS:--1}"
 echo "Warmup steps=${WARMUP_STEPS:-0}; ratio=${WARMUP_RATIO:-0.05}; nonfinite checks=${NONFINITE_CHECK_MODE:-strict}"
+HISTORY_POOL_ARGS=()
+if [[ -n "${HISTORY_OUTPUT_GRID_SIZE:-}" ]]; then
+    if [[ ! "${HISTORY_OUTPUT_GRID_SIZE}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        echo "HISTORY_OUTPUT_GRID_SIZE must be a nonnegative integer" >&2; exit 1
+    fi
+    HISTORY_POOL_ARGS=(--history_output_grid_size "${HISTORY_OUTPUT_GRID_SIZE}")
+fi
+echo "History output grid: ${HISTORY_OUTPUT_GRID_SIZE:-inherit checkpoint (legacy default: no pooling)}"
 # Inspect the configured device list only; do not initialize CUDA in preflight.
 if [[ -z "${CUDA_VISIBLE_DEVICES}" || "${CUDA_VISIBLE_DEVICES}" == *[[:space:]]* ||
       "${CUDA_VISIBLE_DEVICES}" == ,* || "${CUDA_VISIBLE_DEVICES}" == *, ||
@@ -122,5 +130,5 @@ torchrun --standalone --nnodes=1 --nproc_per_node="${GPUS_PER_NODE}" --master_po
     --dispatch_batches False --ddp_find_unused_parameters False \
     --model_max_length 4096 --gradient_checkpointing "${GRADIENT_CHECKPOINTING:-True}" \
     --dataloader_num_workers "${DATALOADER_NUM_WORKERS:-0}" \
-    --lazy_preprocess True --report_to none "$@"
+    --lazy_preprocess True --report_to none "${HISTORY_POOL_ARGS[@]}" "$@"
 } 2>&1 | tee "${LOG_FILE}"

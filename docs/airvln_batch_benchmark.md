@@ -66,3 +66,8 @@ positions per case also do not establish full-dataset peak memory safety for
 long instructions. The observed allocated-memory peaks provide a better basis
 for another controlled checkpointing-memory tradeoff experiment than reserved
 memory alone; that experiment has not been run.
+
+The runner also supports `--comparison history --history-grid-size 6`, fixing
+batch/accumulation at 1/8 and comparing unpooled history against per-frame spatial
+pooling. See [history pooling](airvln_history_pooling.md) for configuration,
+checkpoint inheritance, and a controlled adaptation experiment.

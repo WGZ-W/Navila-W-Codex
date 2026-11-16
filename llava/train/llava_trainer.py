@@ -21,6 +21,7 @@ import os
 import random
 import time
 import weakref
+from types import SimpleNamespace
 from typing import Dict, List, Optional
 
 import torch
@@ -702,6 +703,14 @@ class LLaVATrainer(Trainer):
                 raise ValueError("An OpenFly LoRA checkpoint requires LoRA mode with DDP")
             read_openfly_lora(resume_from_checkpoint, self.args.world_size)
             target = unwrap_model(self.model if model is None else model)
+            # Pooling has no weights, so state-dict shape checks cannot detect
+            # a changed compression policy when callers resume Trainer directly.
+            from llava.model.history_pooling import history_grid_sizes
+
+            with open(os.path.join(resume_from_checkpoint, "config.json")) as handle:
+                saved_config = SimpleNamespace(**json.load(handle))
+            if history_grid_sizes(saved_config) != history_grid_sizes(target.config):
+                raise ValueError("History pooling differs from the checkpoint; use a new OUTPUT_DIR to change pooling")
             checkpoint = os.path.realpath(resume_from_checkpoint)
             if getattr(target, "_preloaded_openfly_lora_path", None) != checkpoint:
                 raise ValueError("OpenFly LoRA adapters and navigation branches must be preloaded before resuming")

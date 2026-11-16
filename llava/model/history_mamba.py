@@ -1,10 +1,14 @@
 """Journal-style temporal visual encoder for OpenFly history frames."""
 
+from types import SimpleNamespace
 from typing import Optional
 
 import torch
 from mamba_ssm import Mamba
 from torch import nn
+from torch.nn import functional as F
+
+from llava.model.history_pooling import history_grid_sizes
 
 
 class VisionMambaBlock(nn.Module):
@@ -37,15 +41,20 @@ class HistoryMamba(nn.Module):
         hidden_size: int = 768,
         depth: int = 4,
         dtype: Optional[torch.dtype] = None,
+        output_grid_size: int = 0,
     ) -> None:
         super().__init__()
-        if image_size % patch_size:
-            raise ValueError("History image size must be divisible by the patch size")
+        self.input_grid_size, self.output_grid_size = history_grid_sizes(
+            SimpleNamespace(
+                history_image_size=image_size, history_patch_size=patch_size, history_output_grid_size=output_grid_size
+            )
+        )
         self.num_frames = num_frames
         self.image_size = image_size
         self.patch_size = patch_size
         self.hidden_size = hidden_size
-        self.num_patches_per_frame = (image_size // patch_size) ** 2
+        self.num_patches_per_frame = self.input_grid_size**2
+        self.num_output_patches_per_frame = self.output_grid_size**2
         module_dtype = dtype or torch.float32
 
         self.patch_embed = nn.Conv2d(
@@ -61,9 +70,7 @@ class HistoryMamba(nn.Module):
         self.blocks = nn.ModuleList([VisionMambaBlock(hidden_size) for _ in range(depth)])
         self.norm = nn.LayerNorm(hidden_size, dtype=module_dtype)
 
-    def forward(
-        self, images: torch.Tensor, valid_mask: Optional[torch.Tensor] = None
-    ) -> torch.Tensor:
+    def forward(self, images: torch.Tensor, valid_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         if images.ndim != 5:
             raise ValueError(f"Expected history images [B,T,3,H,W], received {tuple(images.shape)}")
         batch_size, num_frames, channels, height, width = images.shape
@@ -96,7 +103,21 @@ class HistoryMamba(nn.Module):
         for block in self.blocks:
             hidden_states = block(hidden_states)
         hidden_states = self.norm(hidden_states)
-        return hidden_states * patch_mask.unsqueeze(-1).to(dtype=hidden_states.dtype)
+        hidden_states = hidden_states * patch_mask.unsqueeze(-1).to(dtype=hidden_states.dtype)
+        if self.output_grid_size != self.input_grid_size:
+            # Pool each frame independently, after causal encoding and before
+            # projection into the LLM. Parameter shapes and frame count stay fixed.
+            spatial = hidden_states.reshape(batch_size * num_frames, self.input_grid_size, self.input_grid_size, -1)
+            spatial = F.adaptive_avg_pool2d(spatial.permute(0, 3, 1, 2), self.output_grid_size)
+            hidden_states = spatial.permute(0, 2, 3, 1).reshape(
+                batch_size, num_frames * self.num_output_patches_per_frame, -1
+            )
+            output_mask = valid_mask.repeat_interleave(self.num_output_patches_per_frame, dim=1)
+            hidden_states = hidden_states * output_mask.unsqueeze(-1).to(dtype=hidden_states.dtype)
+        return hidden_states
+
+    def extra_repr(self):
+        return f"frames={self.num_frames}, input_grid={self.input_grid_size}, output_grid={self.output_grid_size}"
 
 
 def build_history_mamba(config, checkpoint_path: Optional[str] = None) -> HistoryMamba:
@@ -113,6 +134,7 @@ def build_history_mamba(config, checkpoint_path: Optional[str] = None) -> Histor
         hidden_size=getattr(config, "history_hidden_size", 768),
         depth=getattr(config, "history_depth", 4),
         dtype=dtype,
+        output_grid_size=getattr(config, "history_output_grid_size", 0) or 0,
     )
     if checkpoint_path:
         state_dict = torch.load(checkpoint_path, map_location="cpu")

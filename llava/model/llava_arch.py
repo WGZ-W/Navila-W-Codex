@@ -514,7 +514,9 @@ class LlavaMetaForCausalLM(ABC):
                     if history_features is not None:
                         cur_history_features = history_features[batch_idx]
                         if history_valid_mask is not None:
-                            patches_per_frame = history_mamba.num_patches_per_frame
+                            patches_per_frame = getattr(
+                                history_mamba, "num_output_patches_per_frame", history_mamba.num_patches_per_frame
+                            )
                             cur_history_token_mask = history_valid_mask[batch_idx].repeat_interleave(
                                 patches_per_frame
                             )

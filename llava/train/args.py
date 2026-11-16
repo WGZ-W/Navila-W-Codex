@@ -89,6 +89,10 @@ class ModelArguments:
     action_head_dropout: float = 0.0
     action_loss_weight: float = 1.0
     enable_history_mamba: bool = False
+    history_output_grid_size: Optional[int] = field(
+        default=None,
+        metadata={"help": "Per-frame pooled history grid; None inherits the checkpoint, 0 disables pooling."},
+    )
 
 
 @dataclass

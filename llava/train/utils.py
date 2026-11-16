@@ -79,7 +79,11 @@ def get_checkpoint_path(output_dir: str, checkpoint_prefix: str = "checkpoint") 
 
 
 def prepare_config_for_training(
-    config: PretrainedConfig, model_args: dataclass, training_args: dataclass, data_args: dataclass
+    config: PretrainedConfig,
+    model_args: dataclass,
+    training_args: dataclass,
+    data_args: dataclass,
+    resume_from_checkpoint: bool = False,
 ) -> None:
     config.chat_template = model_args.chat_template
     assert model_args.vision_tower is not None, "requires vision tower"
@@ -109,6 +113,9 @@ def prepare_config_for_training(
     config.tune_action_head = training_args.tune_action_head
     config.enable_history_mamba = model_args.enable_history_mamba
     config.history_num_frames = data_args.history_num_frames
+    from llava.model.history_pooling import configure_history_pooling
+
+    configure_history_pooling(config, getattr(model_args, "history_output_grid_size", None), resume_from_checkpoint)
     igks_mode = getattr(data_args, "igks_mode", None)
     config.enable_igks = (
         igks_mode != "disabled" if igks_mode is not None else data_args.enable_igks

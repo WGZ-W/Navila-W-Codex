@@ -531,7 +531,7 @@ def train():
             config.resume_path = model_args.model_name_or_path
 
     ## extra configurations
-    prepare_config_for_training(config, model_args, training_args, data_args)
+    prepare_config_for_training(config, model_args, training_args, data_args, resume_from_checkpoint=bool(resume_path))
     record_memory("before_model_load")
     model = model_cls(
         config=config,

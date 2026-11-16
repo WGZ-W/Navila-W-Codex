@@ -202,7 +202,22 @@ def test_checkpoint_rejects_missing_branch_weights_and_changed_hyperparameters(t
         read_openfly_lora(tmp_path)
 
 
-def test_eval_builder_detects_adapter_without_lora_in_directory_name(tmp_path, monkeypatch):
+def test_direct_trainer_resume_rejects_changed_history_pooling(tmp_path):
+    args = make_args(tmp_path)
+    original = apply_openfly_lora(TinyActionModel(), args, str(tmp_path / "base"))
+    save_openfly_lora(original, tmp_path)
+    for filename in ("trainer_state.json", "optimizer.pt", "scheduler.pt", "rng_state.pth"):
+        (tmp_path / filename).write_bytes(b"present")
+    changed = TinyActionModel()
+    changed.config.history_output_grid_size = 6
+    restored = load_openfly_lora(changed, tmp_path, trainable=True, args=args)
+    trainer = LLaVATrainer(model=restored, args=args)
+    with pytest.raises(ValueError, match="History pooling differs"):
+        trainer._load_from_checkpoint(str(tmp_path))
+
+
+@pytest.mark.parametrize("history_grid", [0, 6])
+def test_eval_builder_detects_adapter_without_lora_in_directory_name(tmp_path, monkeypatch, history_grid):
     import llava.model.builder as builder
 
     class Tokenizer:
@@ -213,6 +228,7 @@ def test_eval_builder_detects_adapter_without_lora_in_directory_name(tmp_path, m
             return 0
 
     base = TinyActionModel()
+    base.config.history_output_grid_size = history_grid
     initial = copy.deepcopy(base.state_dict())
     base.config.vision_tower_cfg = {}
     base.config.mm_use_im_patch_token = False
@@ -228,6 +244,7 @@ def test_eval_builder_detects_adapter_without_lora_in_directory_name(tmp_path, m
 
     def construct(config, **kwargs):
         assert config.resume_path == config._name_or_path == str(tmp_path / "base")
+        assert config.history_output_grid_size == history_grid
         restored = TinyActionModel()
         restored.load_state_dict(initial)
         restored.config = config
