@@ -7,9 +7,15 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 DATA_ROOT="${OPENFLY_RLDS_ROOT:-/mnt/sdc/weiguanzhao/OpenFly-rlds-my}"
 DECOMPOSITION_ROOT="${TRAIN_DECOMPOSITION_ROOT:-/mnt/sdc/weiguanzhao/Navila-W-Journal/data/decompositions/vln_history}"
 SIGLIP_MODEL_PATH="${SUBGOAL_SIGLIP_MODEL_PATH:-/mnt/sdc/weiguanzhao/Navila-W-Journal/siglip-base-patch16-224}"
-OUTPUT="${SUBGOAL_COMPLETION_DATA:-${REPO_ROOT}/data/subgoal_completion/train.jsonl}"
+ALIGNMENT_METHOD="${SUBGOAL_ALIGNMENT_METHOD:-auto}"
+DEFAULT_OUTPUT="${REPO_ROOT}/data/subgoal_completion/train.jsonl"
+if [[ "${ALIGNMENT_METHOD}" == "monotone_ot" ]]; then
+    DEFAULT_OUTPUT="${REPO_ROOT}/data/subgoal_completion/train.monotone_ot.jsonl"
+fi
+OUTPUT="${SUBGOAL_COMPLETION_DATA:-${DEFAULT_OUTPUT}}"
 SPLIT="${SUBGOAL_COMPLETION_SPLIT:-train}"
 POSITIVE_WINDOW="${SUBGOAL_POSITIVE_WINDOW:-2}"
+AUDIT_EPISODES="${SUBGOAL_ALIGNMENT_AUDIT_EPISODES:-32}"
 NUM_WORKERS="${SUBGOAL_BUILD_WORKERS:-4}"
 GPU_IDS="${SUBGOAL_BUILD_GPUS:-0,1,2,3}"
 ANNOTATIONS="${SUBGOAL_ALIGNMENT_ANNOTATIONS:-}"
@@ -62,9 +68,14 @@ for ((worker = 0; worker < NUM_WORKERS; worker++)); do
         --device cuda:0
         --split "${SPLIT}"
         --positive-window "${POSITIVE_WINDOW}"
+        --alignment-method "${ALIGNMENT_METHOD}"
         --num-workers "${NUM_WORKERS}"
         --worker-index "${worker}"
     )
+    if [[ "${ALIGNMENT_METHOD}" == "monotone_ot" ]]; then
+        audit_part="${OUTPUT%.jsonl}.alignment.part-${worker}.jsonl"
+        args+=(--alignment-audit-output "${audit_part}" --audit-episodes "${AUDIT_EPISODES}")
+    fi
     if [[ -n "${ANNOTATIONS}" ]]; then
         args+=(--annotations "${ANNOTATIONS}")
     fi
@@ -78,20 +89,41 @@ for ((worker = 0; worker < NUM_WORKERS; worker++)); do
 done
 
 status=0
+has_rows=0
 for worker in "${!PIDS[@]}"; do
     if ! wait "${PIDS[worker]}"; then
         echo "Worker ${worker} failed; inspect ${PARTS[worker]}.log" >&2
         status=1
+    elif [[ -s "${PARTS[worker]}" ]]; then
+        has_rows=1
     fi
 done
 if (( status != 0 )); then
     exit "${status}"
 fi
 
+if (( has_rows == 0 )); then
+    echo "All worker shards are empty. Inspect the worker logs before training." >&2
+    exit 1
+fi
+
 cat -- "${PARTS[@]}" >"${OUTPUT}"
+
+if [[ "${ALIGNMENT_METHOD}" == "monotone_ot" ]]; then
+    declare -a AUDIT_PARTS=()
+    for ((worker = 0; worker < NUM_WORKERS; worker++)); do
+        AUDIT_PARTS+=("${OUTPUT%.jsonl}.alignment.part-${worker}.jsonl")
+    done
+    cat -- "${AUDIT_PARTS[@]}" >"${OUTPUT%.jsonl}.alignment.jsonl"
+    echo "Combined OT audits into ${OUTPUT%.jsonl}.alignment.jsonl"
+fi
 
 echo "Combined ${NUM_WORKERS} shards into ${OUTPUT}"
 wc -l "${OUTPUT}"
-echo "Positive examples: $(grep -c '"label": 1' "${OUTPUT}" || true)"
-echo "Negative examples: $(grep -c '"label": 0' "${OUTPUT}" || true)"
+if [[ "${ALIGNMENT_METHOD}" == "monotone_ot" ]]; then
+    echo "OT targets are soft probabilities in [0, 1]; inspect the audit records before training."
+else
+    echo "Positive examples: $(grep -c '"label": 1' "${OUTPUT}" || true)"
+    echo "Negative examples: $(grep -c '"label": 0' "${OUTPUT}" || true)"
+fi
 

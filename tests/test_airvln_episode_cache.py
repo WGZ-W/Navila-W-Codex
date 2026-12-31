@@ -7,6 +7,7 @@ import runpy
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, call
 
 import lmdb
 import numpy as np
@@ -20,6 +21,7 @@ from llava.data.airvln_episode_cache import (
     episode_archive_paths,
     validate_episode,
 )
+from llava.navigation.airvln_observations import AirVLNEnvironmentError, AirVLNObservationError
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,6 +48,64 @@ def payload():
         np.array([0, 4]),
         np.array([4, 0]),
     ]
+
+
+def test_collect_reopens_scene_and_replays_from_start_after_pose_timeout():
+    from scripts.navigation.collect_airvln_pickle_cache import collect_episode
+
+    task, expected = episode(0), payload()
+    frames = expected[0]
+    observations = [
+        ({name: values[step] for name, values in frames.items()}, False, {})
+        for step in range(len(task["actions"]))
+    ]
+    environment = Mock()
+    environment.reset_episode.side_effect = [observations[0], observations[0]]
+    environment.step.side_effect = [
+        AirVLNEnvironmentError("pose RPC returned false", {"stage": "set_pose"}),
+        observations[1],
+    ]
+    collected, failure = collect_episode(environment, task, scene_retries=2, progress="t0")
+
+    assert failure is None
+    np.testing.assert_array_equal(collected[0]["rgb"], frames["rgb"])
+    np.testing.assert_array_equal(collected[2], task["actions"])
+    assert environment.mock_calls == [
+        call.reset_episode(task),
+        call.step(4),
+        call.close(),
+        call.reset_episode(task),
+        call.step(4),
+    ]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        AirVLNEnvironmentError("pose timeout", {"stage": "set_pose"}),
+        AirVLNObservationError("image timeout", {"reason": "no_sensor_response"}),
+    ],
+)
+def test_collect_propagates_exhausted_scene_failure(error):
+    from scripts.navigation.collect_airvln_pickle_cache import collect_episode
+
+    environment = Mock()
+    environment.reset_episode.side_effect = error
+    with pytest.raises(AirVLNEnvironmentError, match="timeout"):
+        collect_episode(environment, episode(0), scene_retries=2, progress="t0")
+    assert environment.reset_episode.call_count == 3
+    assert environment.close.call_count == 2
+
+
+def test_collect_skips_invalid_rgb_without_reopening_scene():
+    from scripts.navigation.collect_airvln_pickle_cache import collect_episode
+
+    environment = Mock()
+    environment.reset_episode.side_effect = AirVLNObservationError("black frame", {"reason": "invalid_rgb"})
+    collected, failure = collect_episode(environment, episode(0), scene_retries=2, progress="t0")
+    assert collected is None and failure["details"]["reason"] == "invalid_rgb"
+    environment.reset_episode.assert_called_once()
+    environment.close.assert_not_called()
 
 
 def test_episode_pose_uses_native_wxyz_quaternion_order():

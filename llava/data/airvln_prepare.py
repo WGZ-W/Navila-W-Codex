@@ -8,19 +8,28 @@ from pathlib import Path
 
 import numpy as np
 
+AIRVLN_DATASETS = ("aerialvln", "aerialvln-s")
+
+
+def validate_dataset_name(dataset):
+    if dataset not in AIRVLN_DATASETS:
+        raise ValueError(f"Unsupported AirVLN dataset {dataset!r}; expected one of {AIRVLN_DATASETS}")
+    return dataset
+
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def read_train_groups(workspace, *, allow_partial=False, rejected=None):
+def read_train_groups(workspace, *, dataset="aerialvln", allow_partial=False, rejected=None):
     """Validate whole trajectories; optional exclusions never alter action IDs.
 
     Split leakage and ambiguous/unsafe IDs always fail, even in partial mode.
     The caller supplies ``rejected`` to include annotation exclusions in its
     coverage report alongside missing or malformed RGB trajectories.
     """
-    path = Path(workspace) / "DATA/data/aerialvln/train.json"
+    dataset = validate_dataset_name(dataset)
+    path = Path(workspace) / "DATA/data" / dataset / "train.json"
     with path.open() as handle:
         episodes = json.load(handle)["episodes"]
     raw_groups = {}
@@ -32,11 +41,31 @@ def read_train_groups(workspace, *, allow_partial=False, rejected=None):
         seen_episodes.add(eid)
         raw_groups.setdefault(tid, []).append(episode)
     # Inspect official validation files only to reject ID leakage, never to build labels.
+    # AerialVLN-S reuses some exact routes between train and val_seen with
+    # different instructions. Exclude those routes from training so validation
+    # does not share a route with the training manifests.
+    seen_overlap = set()
     for split in ("val_seen", "val_unseen"):
         with (path.parent / f"{split}.json").open() as handle:
             held_out = json.load(handle)["episodes"]
-        if set(raw_groups) & {str(e["trajectory_id"]) for e in held_out}:
+        overlap = set(raw_groups) & {str(e["trajectory_id"]) for e in held_out}
+        if overlap and split == "val_seen" and dataset == "aerialvln-s":
+            seen_overlap = overlap
+            if rejected is not None:
+                rejected.extend(
+                    {
+                        "trajectory_id": trajectory_id,
+                        "episode_ids": [str(row["episode_id"]) for row in raw_groups[trajectory_id]],
+                        "stage": "seen_route_overlap",
+                        "error": "Excluded because this route also appears in val_seen",
+                    }
+                    for trajectory_id in sorted(overlap)
+                )
+            continue
+        if overlap:
             raise ValueError(f"train/{split} trajectory overlap; repair source split provenance")
+    for trajectory_id in seen_overlap:
+        del raw_groups[trajectory_id]
     groups = {}
     for tid, related in raw_groups.items():
         group = None

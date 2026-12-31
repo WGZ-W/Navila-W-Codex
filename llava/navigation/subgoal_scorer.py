@@ -54,3 +54,13 @@ class SigLIPSubgoalScorer:
         if next_subgoal is not None:
             next_score = float(torch.dot(image_feature, self._text_embedding(next_subgoal)).item())
         return current_score, next_score
+
+    @torch.inference_mode()
+    def score_all(self, image: Image.Image, subgoals: list[Subgoal] | tuple[Subgoal, ...]) -> list[float]:
+        """Score one frame against every subgoal, encoding the image once."""
+        if not subgoals:
+            raise ValueError("score_all requires at least one subgoal")
+        inputs = self.processor(images=[image.convert("RGB")], return_tensors="pt")
+        inputs = {name: value.to(self.device) for name, value in inputs.items()}
+        image_feature = F.normalize(self.model.get_image_features(**inputs).float(), dim=-1)[0]
+        return [float(torch.dot(image_feature, self._text_embedding(subgoal)).item()) for subgoal in subgoals]

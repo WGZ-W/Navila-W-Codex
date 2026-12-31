@@ -126,9 +126,14 @@ save a partial summary and exit nonzero; they do not claim a completed baseline.
 The evaluator retries simulator failures once by default (`--episode-retries 1`).
 Each retry closes/rebuilds the scene and restarts the affected episode, resetting
 history and the completion controller. Exhausted episodes are recorded in
-`failures.jsonl`; other episodes continue. Three consecutive exhausted episodes
-stop the run (`--max-consecutive-episode-errors 3`). Policy exceptions, CUDA OOMs
-and interruptions stop immediately, preserving completed samples.
+`failures.jsonl` and remaining episodes continue. The default
+`--max-consecutive-episode-errors 0` allows evaluation of all selected episodes.
+Set a positive limit to stop after that many consecutive exhausted episodes.
+`--episode-retries 0` skips failed episodes after the first attempt. Invalid
+sensor data and non-finite episode results also enter the episode recovery path.
+Policy exceptions, CUDA OOMs and interruptions stop immediately, preserving
+completed samples. Runs with skipped episodes retain partial status; the
+summary includes attempted and unattempted counts and coverage.
 
 RGB and depth are validated separately. A black reset frame is retried; valid RGB
 with native depth collision evidence still terminates normally and records

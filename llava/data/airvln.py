@@ -9,6 +9,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from llava.constants import IGNORE_INDEX
+from llava.data.airvln_prepare import validate_dataset_name
 from llava.data.openfly import _empty_history_pixels
 from llava.mm_utils import process_images
 from llava.model.action_head import format_navigation_action_prompt
@@ -22,11 +23,18 @@ def recent_history_indices(step, capacity=4):
     return list(range(max(0, step - capacity), step))
 
 
-def validate_partitions(train, dev):
+def validate_partitions(train, dev, *, expected_variant=None):
     train_ids = {row["trajectory_id"] for row in train.trajectories}
     dev_ids = {row["trajectory_id"] for row in dev.trajectories}
     if train_ids & dev_ids:
         raise ValueError("Train/dev trajectory leakage")
+    # Manifests exported before variants were introduced used standard AerialVLN.
+    train_variant = validate_dataset_name(train.meta.get("dataset_variant", "aerialvln"))
+    dev_variant = validate_dataset_name(dev.meta.get("dataset_variant", "aerialvln"))
+    if train_variant != dev_variant:
+        raise ValueError(f"Train/dev dataset variants differ: {train_variant} and {dev_variant}")
+    if expected_variant is not None and train_variant != validate_dataset_name(expected_variant):
+        raise ValueError(f"Expected {expected_variant} manifests, found {train_variant}")
     if (
         train.meta["partition"] != "train"
         or dev.meta["partition"] != "dev"

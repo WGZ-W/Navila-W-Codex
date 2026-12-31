@@ -96,3 +96,24 @@ history capacities of 576 and 144 tokens. Peaks include model loading and warmup
 the substantial fixed base weights limit process-memory reductions. These are
 single-GPU throughput measurements, not a measured three-GPU speedup or evidence
 that navigation accuracy is preserved.
+
+## Full three-GPU training profile
+
+`scripts/train/airvln_history_grid6_3gpu.sh` warm-starts the original LoRA and
+navigation branches from unpooled checkpoint-32000. Its default output is
+`/mnt/sdb/weiguanzhao/navila-airvln-history-grid6-lora`. It uses the full collected
+snapshot for three new epochs, GPU indices 1,2,3, global batch 24, learning rate
+1e-5, 200 warmup updates, and evaluation/saving every 1000 updates with all
+checkpoints retained. It starts a new optimizer, scheduler, step counter and
+sample traversal; this is not resuming the original optimizer.
+
+```bash
+conda activate navila
+cd /mnt/sdc/weiguanzhao/Navila-W-Codex
+bash scripts/train/airvln_history_grid6_3gpu.sh
+```
+
+Only launch when the chosen GPUs are free. The profile does not stop other jobs.
+To resume an interrupted **compressed** run, repeat the same command with
+`ALLOW_AUTO_RESUME=1`. Keep the manifests and LoRA base unchanged. New training
+logs and memory records are written beneath the new output's `logs/` directory.

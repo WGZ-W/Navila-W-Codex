@@ -26,6 +26,7 @@ def create_environment(
     frame_timeout=0.0,
     track_metrics=True,
     detect_collisions=True,
+    require_depth=True,
     observation_diagnostics=None,
 ):
     # AirVLN's legacy modules parse argv at import time. Supply only their own
@@ -92,6 +93,7 @@ def create_environment(
             self.VectorEnvUtil = SynchronousSensors()
             self.simulator_tool = None
             self._last_valid_rgb = None
+            self.require_depth = require_depth
             self._last_action = None
             self._phase = "reset"
             self._frame_details = {}
@@ -144,13 +146,16 @@ def create_environment(
         def _observe(self):
             if frame_timeout > 0:
                 time.sleep(0.1)  # Let a newly applied pose reach the renderer.
-            observations = self.get_obs()
-            # get_obs may detect a collision; refresh terminal success afterwards.
-            self.update_measurements()
-            observation = observations[0][0]
-            observation["rgb_valid"] = self._frame_details.get("rgb_valid", True)
-            observation["terminal_rgb_fallback"] = self._frame_details.get("terminal_rgb_fallback", False)
-            return observation, bool(self.sim_states[0].is_end), self._info()
+            try:
+                observations = self.get_obs()
+                # get_obs may detect a collision; refresh terminal success afterwards.
+                self.update_measurements()
+                observation = observations[0][0]
+                observation["rgb_valid"] = self._frame_details.get("rgb_valid", True)
+                observation["terminal_rgb_fallback"] = self._frame_details.get("terminal_rgb_fallback", False)
+                return observation, bool(self.sim_states[0].is_end), self._info()
+            except (ValueError, TypeError, KeyError, IndexError) as error:
+                raise self._simulator_error("observation", error) from error
 
         def _info(self):
             state = self.sim_states[0]
@@ -191,7 +196,10 @@ def create_environment(
                 attempts += 1
                 try:
                     responses = self.simulator_tool.getImageResponses(
-                        get_rgb=True, get_depth=True, max_attempts=1, allow_constant_depth=True
+                        get_rgb=True,
+                        get_depth=self.require_depth,
+                        max_attempts=1,
+                        allow_constant_depth=True,
                     )
                 except Exception as error:
                     responses = None
@@ -225,7 +233,8 @@ def create_environment(
                             and self._last_action not in (None, 0)
                             and self._last_valid_rgb is not None
                         )
-                        if (details["rgb_valid"] and details["depth_valid"]) or terminal_bad_rgb:
+                        depth_ok = details["depth_valid"] or not self.require_depth
+                        if (details["rgb_valid"] and depth_ok) or terminal_bad_rgb:
                             if collision:
                                 state.is_collisioned = state.is_end = True
                             if details["rgb_valid"]:
@@ -246,7 +255,9 @@ def create_environment(
                                     depth,
                                 )
                             return [(rgb, depth, state)]
-                        details["reason"] = "invalid_rgb_or_depth"
+                        details["reason"] = (
+                            "invalid_rgb_or_depth" if self.require_depth else "invalid_rgb"
+                        )
                 if time.monotonic() >= deadline:
                     details = observation_diagnostics.record(
                         {

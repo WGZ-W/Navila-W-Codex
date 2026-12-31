@@ -84,7 +84,8 @@ if config.get('enable_action_head') and config.get('num_actions', 10) != 8:
     raise SystemExit('Use the original NaVILA base or an AirVLN native8 checkpoint; the 7600 OpenFly head has 10 outputs.')
 args = SimpleNamespace(history_num_frames=4, enable_igks=False, igks_mode='disabled')
 datasets = [AirVLNActionDataset(os.environ[f'AIRVLN_{name}_MANIFEST'], None, None, args) for name in ('TRAIN', 'DEV')]
-validate_partitions(*datasets)
+validate_partitions(*datasets, expected_variant=os.environ.get('AIRVLN_DATASET') or None)
+print('Dataset variant:', datasets[0].meta.get('dataset_variant', 'aerialvln'))
 if os.environ.get('AIRVLN_REQUIRE_COMPLETE_DATA') == '1':
     validate_complete_coverage(*datasets)
 if os.environ.get('AIRVLN_REQUIRE_COLLECTED_DATA') == '1':

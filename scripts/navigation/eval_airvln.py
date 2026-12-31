@@ -22,6 +22,7 @@ def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, default=Path("/mnt/sdd/weiguanzhao/AirVLN_ws"))
     parser.add_argument("--airvln-root", type=Path, default=ROOT / "AirVLN")
+    parser.add_argument("--dataset", choices=["aerialvln", "aerialvln-s"], default="aerialvln")
     parser.add_argument("--split", choices=["train", "val_seen", "val_unseen", "test"], default="val_unseen")
     parser.add_argument("--episodes", type=int, default=-1)
     parser.add_argument(
@@ -53,7 +54,10 @@ def arguments():
     parser.add_argument("--history-mode", choices=["auto", "recent", "igks", "none"], default="auto")
     parser.add_argument("--frame-timeout", type=float, default=10.0)
     parser.add_argument("--episode-retries", type=int, default=1, help="Scene rebuild/retries after simulator errors")
-    parser.add_argument("--max-consecutive-episode-errors", type=int, default=3)
+    parser.add_argument(
+        "--max-consecutive-episode-errors", type=int, default=0,
+        help="Stop after this many consecutive failed episodes; 0 continues through all selected episodes",
+    )
     parser.add_argument(
         "--max-error-snapshots", type=int, default=16, help="Run-wide cap on saved invalid sensor arrays"
     )
@@ -86,7 +90,7 @@ def arguments():
         or args.episodes == 0
         or args.episodes < -1
         or args.episode_retries < 0
-        or args.max_consecutive_episode_errors <= 0
+        or args.max_consecutive_episode_errors < 0
         or args.max_error_snapshots < 0
     ):
         parser.error("Budgets must be positive; episodes must be -1 or positive")
@@ -126,7 +130,7 @@ def arguments():
 def preflight(args):
     from llava.navigation.airvln import episode_decomposition, read_episodes
 
-    episodes = read_episodes(args.workspace, args.split, args.episodes)
+    episodes = read_episodes(args.workspace, args.split, args.episodes, dataset=args.dataset)
     errors = []
     required = [args.checkpoint / "config.json", args.airvln_root / "src/vlnce_src/env.py"]
     if getattr(args, "resume_from", None) is not None:

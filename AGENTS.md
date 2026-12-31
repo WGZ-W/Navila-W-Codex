@@ -40,3 +40,5 @@ After each modification, assess and report whether a commit is warranted. If so,
 ## Configuration & Operational Safety
 
 Configure paths through launcher environment variables; keep weights, datasets, logs, and secrets out of commits. Use a new output directory when switching training modes. Preserve referenced LoRA base checkpoints. Launch GPU training or simulators only when requested. See `docs/openfly_training_modes.md` and `docs/openfly_memory_audit.md` before changing resource settings.
+
+Agents may inspect and modify repository code, configuration, tests, and documentation. Do not execute training, evaluation, preprocessing, simulator, or other project runtime scripts; provide the exact command and let the user run it. Static code checks may run when useful, but GPU jobs and commands that create or change runtime artifacts are user-run operations.

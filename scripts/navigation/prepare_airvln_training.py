@@ -15,7 +15,8 @@ sys.path.insert(0, str(ROOT))
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, default=Path("/mnt/sdd/weiguanzhao/AirVLN_ws"))
-    parser.add_argument("--output", type=Path, default=ROOT / "data/airvln/full_instruction")
+    parser.add_argument("--dataset", choices=("aerialvln", "aerialvln-s"), default="aerialvln")
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--rgb-lmdb", type=Path)
     parser.add_argument(
         "--episode-lmdb", type=Path, action="append", default=[], help="Trusted episode LMDB; repeatable"
@@ -62,18 +63,28 @@ def main():
     from llava.data.airvln_prepare import digest, read_train_groups, validate_rgb, write_manifests
 
     rejected = []
-    groups = read_train_groups(args.workspace, allow_partial=args.allow_partial, rejected=rejected)
+    groups = read_train_groups(
+        args.workspace, dataset=args.dataset, allow_partial=args.allow_partial, rejected=rejected
+    )
     annotation_rejected = len(rejected)
     if annotation_rejected:
         print(
-            f"Excluded {annotation_rejected} incompatible annotation trajectories; details will be in coverage.json",
+            f"Excluded {annotation_rejected} trajectories due to split policy or invalid annotations; "
+            "details will be in coverage.json",
             flush=True,
         )
-    output = args.output.resolve()
+    if args.output is None:
+        default_name = "full_instruction" if args.dataset == "aerialvln" else "aerialvln_s_full_instruction"
+        output = ROOT / "data/airvln" / default_name
+    else:
+        output = args.output
+    output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    source = args.rgb_lmdb or args.workspace / "DATA/img_features/collect/AerialVLN/train_rgb"
+    collection_name = "AerialVLN" if args.dataset == "aerialvln" else "AerialVLN-S"
+    source = args.rgb_lmdb or args.workspace / "DATA/img_features/collect" / collection_name / "train_rgb"
     source_metadata = {
         "workspace": str(args.workspace.resolve()),
+        "dataset_variant": args.dataset,
         "rgb_order": args.rgb_order,
         "frame_source": "simulator" if args.collect else str(source.resolve()),
     }
@@ -273,7 +284,8 @@ def main():
                     "annotation_rejected": annotation_rejected,
                 },
             }
-        if rejected and not args.allow_partial:
+        unexpected_rejections = [row for row in rejected if row.get("stage") != "seen_route_overlap"]
+        if unexpected_rejections and not args.allow_partial:
             raise ValueError(
                 "Some trajectories are missing/invalid. See coverage.json; collect them or explicitly use --allow-partial"
             )

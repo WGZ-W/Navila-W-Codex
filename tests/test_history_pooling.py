@@ -6,9 +6,10 @@ import pytest
 import torch
 from torch import nn
 from torch.nn import functional as F
-from transformers import LlamaConfig, LlamaForCausalLM, PretrainedConfig
+from transformers import LlamaConfig, LlamaForCausalLM
 
 from llava.constants import IMAGE_TOKEN_INDEX
+from llava.model.configuration_llava import LlavaConfig
 from llava.model.history_pooling import configure_history_pooling, history_grid_sizes
 
 
@@ -81,14 +82,15 @@ def test_invalid_grids_are_rejected(history_factory, grid):
 
 
 def test_config_inherits_saved_pooling_and_requires_new_optimizer_for_changes(tmp_path):
-    config = PretrainedConfig(history_image_size=384, history_patch_size=32)
+    config = LlavaConfig(history_image_size=384, history_patch_size=32)
     configure_history_pooling(config)
     assert config.history_output_grid_size == 0
     configure_history_pooling(config, 6)
     config.save_pretrained(tmp_path)
-    restored = PretrainedConfig.from_pretrained(tmp_path)
+    restored = LlavaConfig.from_pretrained(tmp_path)
     configure_history_pooling(restored, resuming=True)
     assert history_grid_sizes(restored) == (12, 6)
+    configure_history_pooling(restored, 6, resuming=True)
     with pytest.raises(ValueError, match="restoring an optimizer"):
         configure_history_pooling(restored, 0, resuming=True)
     configure_history_pooling(restored, 0)  # Explicit warm start into a new experiment.

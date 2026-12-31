@@ -12,6 +12,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from .airvln_observations import AirVLNObservationError
 from .prompting import build_subgoal_instruction
 from .schemas import load_decomposition
 
@@ -40,12 +41,14 @@ def expand_action(action_id: int) -> tuple[int, ...]:
     return (1,) * (action_id - 6) if action_id in (8, 9) else (action_id,)
 
 
-def read_episodes(workspace: Path, split: str, limit: int = -1) -> list[dict]:
+def read_episodes(workspace: Path, split: str, limit: int = -1, dataset: str = "aerialvln") -> list[dict]:
     if split not in {"train", "val_seen", "val_unseen", "test"}:
         raise ValueError(f"Unsupported AirVLN split: {split}")
+    if dataset not in {"aerialvln", "aerialvln-s"}:
+        raise ValueError(f"Unsupported AirVLN dataset: {dataset}")
     if limit != -1 and limit <= 0:
         raise ValueError("Episode limit must be -1 or positive")
-    with (workspace / "DATA/data/aerialvln" / f"{split}.json").open(encoding="utf-8") as handle:
+    with (workspace / "DATA/data" / dataset / f"{split}.json").open(encoding="utf-8") as handle:
         episodes = json.load(handle)["episodes"]
     if not episodes:
         raise ValueError("AirVLN split is empty")
@@ -74,9 +77,12 @@ def episode_decomposition(root: Path, episode: dict):
 
 
 def image_from_observation(observation: dict, rgb_order: str) -> Image.Image:
-    rgb = np.asarray(observation["rgb"])
-    if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
-        raise ValueError(f"Expected uint8 HWC RGB image, got {rgb.shape} {rgb.dtype}")
+    rgb = np.asarray(observation.get("rgb"))
+    if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8 or not rgb.size:
+        raise AirVLNObservationError(
+            f"Expected nonempty uint8 HWC RGB image, got {rgb.shape} {rgb.dtype}",
+            {"reason": "invalid_rgb", "rgb_shape": list(rgb.shape), "rgb_dtype": str(rgb.dtype)},
+        )
     if rgb_order == "BGR":
         rgb = rgb[:, :, ::-1].copy()
     elif rgb_order != "RGB":

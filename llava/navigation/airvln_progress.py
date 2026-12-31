@@ -140,6 +140,8 @@ class EvaluationProgress:
             "pending_episodes": expected - len(self.records),
             "failed_episodes": len(self.failed),
             "failed_episode_ids": self.failed,
+            "attempted_episodes": len(self.records) + len(self.failed),
+            "unattempted_episodes": expected - len(self.records) - len(self.failed),
             "attempt_errors": self.attempt_errors,
             "metrics_scope": "completed_episodes",
             "coverage": len(self.records) / expected if expected else 0,
@@ -168,10 +170,10 @@ class EvaluationProgress:
         temporary.replace(path)
         return result
 
-    def run(self, environment_factory, evaluate, *, retries=1, max_consecutive_errors=3):
+    def run(self, environment_factory, evaluate, *, retries=1, max_consecutive_errors=0):
         """Rebuild scenes after simulator errors; never retry policy exceptions."""
-        if retries < 0 or max_consecutive_errors <= 0:
-            raise ValueError("Retries must be nonnegative and consecutive-error limit positive")
+        if retries < 0 or max_consecutive_errors < 0:
+            raise ValueError("Retries and consecutive-error limit must be nonnegative")
         environment = None
         consecutive_errors = 0
 
@@ -200,6 +202,19 @@ class EvaluationProgress:
                         if environment is None:
                             environment = environment_factory()
                         result = evaluate(environment, episode, attempt)
+                        if any(
+                            not isinstance(result.get(key), (int, float)) or not math.isfinite(result[key])
+                            for key in METRICS
+                        ):
+                            raise AirVLNEnvironmentError(
+                                "Invalid episode metrics", {"reason": "invalid_episode_metrics"}
+                            )
+                        try:
+                            serialized = json.dumps(result, allow_nan=False)
+                        except ValueError as error:
+                            raise AirVLNEnvironmentError(
+                                f"Invalid episode result: {error}", {"reason": "invalid_episode_result"}
+                            ) from error
                     except AirVLNEnvironmentError as error:
                         self.attempt_errors += 1
                         failure = {
@@ -219,11 +234,12 @@ class EvaluationProgress:
                             self.failed.append(eid)
                             consecutive_errors += 1
                             self.save_summary()
+                            print(f"Skipping episode {eid} after {attempt} failed attempt(s)", flush=True)
                         continue
                     # Write before recording completion so disk failures cannot
                     # count an unpersisted episode as successfully evaluated.
                     with (self.output / "samples.jsonl").open("a", encoding="utf-8") as handle:
-                        handle.write(json.dumps(result, allow_nan=False) + "\n")
+                        handle.write(serialized + "\n")
                     self.records.append(result)
                     self.completed.add(eid)
                     consecutive_errors = 0
@@ -234,7 +250,7 @@ class EvaluationProgress:
                         flush=True,
                     )
                     break
-                if consecutive_errors >= max_consecutive_errors:
+                if max_consecutive_errors and consecutive_errors >= max_consecutive_errors:
                     raise AirVLNEnvironmentError(f"Stopped after {consecutive_errors} consecutive episode failures")
         finally:
             close_environment()

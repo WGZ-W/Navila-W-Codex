@@ -40,6 +40,7 @@ htmlcov/
 # Generated completion features, labels, and worker shards
 /data/subgoal_completion/
 /data/airvln/
+/data/decompositions/openfly/vln_history_v2/
 
 # Keep dataset examples eligible for version control
 !**/alpaca-data-conversation.json

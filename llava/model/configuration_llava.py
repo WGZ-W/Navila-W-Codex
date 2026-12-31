@@ -60,6 +60,7 @@ class LlavaConfig(PretrainedConfig):
         enable_igks=False,
         igks_threshold_scale=0.5,
         igks_redundancy_threshold=0.9,
+        history_output_grid_size=0,
         **kwargs,
     ):
         super().__init__()
@@ -98,6 +99,7 @@ class LlavaConfig(PretrainedConfig):
         self.history_num_frames = history_num_frames
         self.history_image_size = history_image_size
         self.history_patch_size = history_patch_size
+        self.history_output_grid_size = history_output_grid_size
         self.history_hidden_size = history_hidden_size
         self.history_depth = history_depth
         self.enable_igks = enable_igks

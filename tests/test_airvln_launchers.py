@@ -14,11 +14,14 @@ ROOT = Path(__file__).resolve().parents[1]
 def launcher_env(tmp_path):
     fake = tmp_path / "bin/python"
     fake.parent.mkdir()
-    fake.write_text('#!/bin/bash\nprintf "cwd=%s\\n" "$PWD"\nprintf "%s\\n" "$@"\n')
+    fake.write_text(
+        '#!/bin/bash\nprintf "cwd=%s\\n" "$PWD"\nprintf "gpu=%s device=%s\\n" "$CUDA_VISIBLE_DEVICES" "$NAVILA_EVAL_DEVICE"\n'
+        'printf "%s\\n" "$@"\n'
+    )
     fake.chmod(0o755)
     env = dict(os.environ)
     for name in tuple(env):
-        if name.startswith(("AIRVLN_", "NAVILA_", "SUBGOAL_", "IGKS_")) or name == "CUDA_VISIBLE_DEVICES":
+        if name.startswith(("AIRVLN_", "AERIALVLN_", "NAVILA_", "SUBGOAL_", "IGKS_")) or name == "CUDA_VISIBLE_DEVICES":
             env.pop(name)
     env.update(
         PATH=f"{fake.parent}:{os.environ['PATH']}",
@@ -40,6 +43,28 @@ def test_eval_launcher_selects_7600_and_forwards_smoke_test_options(launcher_env
     assert "checkpoint-7600" in result.stdout
     assert "--episodes\n1" in result.stdout and "--check-only" in result.stdout
     assert "--port\n31000" in result.stdout
+
+
+def test_aerialvln_s_eval_uses_physical_gpu_two_and_native_baseline(launcher_env):
+    launcher_env.update(CUDA_VISIBLE_DEVICES="0", NAVILA_EVAL_DEVICE="cuda:2")
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts/navigation/eval_aerialvln_s.sh"), "--episodes", "5"],
+        env=launcher_env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    for option in (
+        "gpu=2 device=cuda:0",
+        "checkpoint-92000",
+        "--dataset\naerialvln-s",
+        "--split\nval_seen",
+        "--instruction-mode\nfull",
+        "--history-mode\nrecent",
+        "--max-steps\n500",
+        "--episodes\n5",
+    ):
+        assert option in result.stdout
 
 
 def test_server_uses_private_runtime_and_external_scenes(launcher_env):

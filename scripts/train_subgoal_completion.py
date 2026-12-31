@@ -2,7 +2,8 @@
 """Train the temporal subgoal-completion classifier from step-level JSONL.
 
 Each line must contain episode_id, subgoal_id, step_index, score_current,
-score_next (number or null), action_id, is_final, max_steps, and label.
+score_next (number or null), action_id, is_final, max_steps, and label. Soft
+labels and optional label_weight fields are supported for OT pseudo-labels.
 Episodes, rather than individual windows, are assigned to train/validation.
 """
 
@@ -69,14 +70,17 @@ def load_sequences(path: Path, max_length: int, validation_fraction: float):
     for (episode_id, _), rows in groups.items():
         rows.sort(key=lambda item: int(item["step_index"]))
         tracker = CompletionFeatureTracker()
-        features, actions, labels = [], [], []
+        features, actions, labels, weights = [], [], [], []
         for row in rows:
             action_id = int(row["action_id"])
             if not 0 <= action_id < 10:
                 raise ValueError(f"invalid action_id={action_id} in episode {episode_id}")
             label = float(row["label"])
-            if label not in {0.0, 1.0}:
-                raise ValueError(f"label must be 0 or 1 in episode {episode_id}")
+            label_weight = float(row.get("label_weight", 1.0))
+            if not 0.0 <= label <= 1.0:
+                raise ValueError(f"label must be in [0, 1] in episode {episode_id}")
+            if not torch.isfinite(torch.tensor(label_weight)) or label_weight <= 0:
+                raise ValueError(f"label_weight must be finite and positive in episode {episode_id}")
             features.append(
                 tracker.step(
                     float(row["score_current"]),
@@ -87,8 +91,9 @@ def load_sequences(path: Path, max_length: int, validation_fraction: float):
             )
             actions.append(action_id)
             labels.append(label)
+            weights.append(label_weight)
             start = max(0, len(features) - max_length)
-            sample = (features[start:].copy(), actions[start:].copy(), labels[-1])
+            sample = (features[start:].copy(), actions[start:].copy(), labels[-1], weights[-1])
             (validation if _validation_episode(episode_id, validation_fraction) else train).append(sample)
     if not train or not validation:
         raise ValueError("episode split produced an empty train or validation set")
@@ -107,29 +112,50 @@ class CompletionDataset(Dataset):
 
 
 def collate(samples):
-    lengths = torch.tensor([len(features) for features, _, _ in samples], dtype=torch.long)
+    lengths = torch.tensor([len(features) for features, _, _, _ in samples], dtype=torch.long)
     max_length = int(lengths.max())
     numeric = torch.zeros(len(samples), max_length, len(FEATURE_NAMES), dtype=torch.float32)
     actions = torch.full((len(samples), max_length), 10, dtype=torch.long)
-    labels = torch.tensor([label for _, _, label in samples], dtype=torch.float32)
-    for index, (features, action_ids, _) in enumerate(samples):
+    labels = torch.tensor([label for _, _, label, _ in samples], dtype=torch.float32)
+    weights = torch.tensor([weight for _, _, _, weight in samples], dtype=torch.float32)
+    for index, (features, action_ids, _, _) in enumerate(samples):
         length = len(features)
         numeric[index, :length] = torch.tensor(features, dtype=torch.float32)
         actions[index, :length] = torch.tensor(action_ids, dtype=torch.long)
-    return numeric, actions, lengths, labels
+    return numeric, actions, lengths, labels, weights
 
 
 def evaluate(model, loader, criterion, device):
     model.eval()
-    loss_sum = correct = count = 0
+    loss_sum = brier_sum = weight_sum = correct = 0.0
+    true_positive = false_positive = false_negative = 0.0
     with torch.inference_mode():
-        for numeric, actions, lengths, labels in loader:
-            numeric, actions, labels = numeric.to(device), actions.to(device), labels.to(device)
+        for numeric, actions, lengths, labels, weights in loader:
+            numeric, actions, labels, weights = (
+                numeric.to(device), actions.to(device), labels.to(device), weights.to(device)
+            )
             logits, _ = model(numeric, actions, lengths=lengths)
-            loss_sum += float(criterion(logits, labels).item()) * len(labels)
-            correct += int(((logits >= 0) == labels.bool()).sum().item())
-            count += len(labels)
-    return loss_sum / count, correct / count
+            probabilities = torch.sigmoid(logits)
+            predictions, hard_labels = probabilities >= 0.5, labels >= 0.5
+            loss_sum += float((criterion(logits, labels) * weights).sum().item())
+            brier_sum += float((((probabilities - labels) ** 2) * weights).sum().item())
+            weight_sum += float(weights.sum().item())
+            correct += float(((predictions == hard_labels).float() * weights).sum().item())
+            true_positive += float((predictions & hard_labels).float().mul(weights).sum().item())
+            false_positive += float((predictions & ~hard_labels).float().mul(weights).sum().item())
+            false_negative += float((~predictions & hard_labels).float().mul(weights).sum().item())
+    precision = true_positive / max(true_positive + false_positive, 1e-12)
+    recall = true_positive / max(true_positive + false_negative, 1e-12)
+    f1 = 2 * precision * recall / max(precision + recall, 1e-12)
+    denominator = max(weight_sum, 1e-12)
+    return {
+        "loss": loss_sum / denominator,
+        "accuracy": correct / denominator,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "brier": brier_sum / denominator,
+    }
 
 
 def main() -> None:
@@ -171,12 +197,13 @@ def main() -> None:
         model = DillmStyleMFDClassifier(DillmMFDConfig()).to(device)
     else:
         model = SubgoalCompletionClassifier(CompletionClassifierConfig()).to(device)
-    positive_count = sum(label for _, _, label in train_samples)
-    negative_count = len(train_samples) - positive_count
-    if positive_count == 0:
+    positive_count = sum(label * weight for _, _, label, weight in train_samples)
+    negative_count = sum((1.0 - label) * weight for _, _, label, weight in train_samples)
+    if positive_count <= 0:
         raise ValueError("training data contains no positive completion labels")
     criterion = torch.nn.BCEWithLogitsLoss(
-        pos_weight=torch.tensor(negative_count / positive_count, dtype=torch.float32, device=device)
+        pos_weight=torch.tensor(negative_count / positive_count, dtype=torch.float32, device=device),
+        reduction="none",
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)
 
@@ -185,22 +212,26 @@ def main() -> None:
     metric_history = []
     for epoch in range(1, args.epochs + 1):
         model.train()
-        running_loss = count = 0
-        for numeric, actions, lengths, labels in train_loader:
-            numeric, actions, labels = numeric.to(device), actions.to(device), labels.to(device)
+        running_loss = count = 0.0
+        for numeric, actions, lengths, labels, weights in train_loader:
+            numeric, actions, labels, weights = (
+                numeric.to(device), actions.to(device), labels.to(device), weights.to(device)
+            )
             optimizer.zero_grad(set_to_none=True)
             logits, _ = model(numeric, actions, lengths=lengths)
-            loss = criterion(logits, labels)
+            loss = (criterion(logits, labels) * weights).sum() / weights.sum().clamp_min(1e-12)
             loss.backward()
             clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
-            running_loss += float(loss.item()) * len(labels)
-            count += len(labels)
-        validation_loss, validation_accuracy = evaluate(model, validation_loader, criterion, device)
+            running_loss += float(loss.item()) * float(weights.sum().item())
+            count += float(weights.sum().item())
+        validation_metrics = evaluate(model, validation_loader, criterion, device)
+        validation_loss = validation_metrics["loss"]
         train_loss = running_loss / count
         print(
             f"epoch={epoch} train_loss={train_loss:.6f} "
-            f"validation_loss={validation_loss:.6f} validation_accuracy={validation_accuracy:.4f}"
+            f"validation_loss={validation_loss:.6f} validation_accuracy={validation_metrics['accuracy']:.4f} "
+            f"validation_f1={validation_metrics['f1']:.4f} validation_brier={validation_metrics['brier']:.4f}"
         )
         if validation_loss < best_loss:
             best_loss = validation_loss
@@ -212,7 +243,7 @@ def main() -> None:
                 "epoch": epoch,
                 "train_loss": train_loss,
                 "validation_loss": validation_loss,
-                "validation_accuracy": validation_accuracy,
+                **{f"validation_{name}": value for name, value in validation_metrics.items() if name != "loss"},
             }
         )
         args.metrics_output.parent.mkdir(parents=True, exist_ok=True)

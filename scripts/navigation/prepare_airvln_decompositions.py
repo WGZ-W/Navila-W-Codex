@@ -26,6 +26,7 @@ SYSTEM_PROMPT = (
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, default=Path("/mnt/sdd/weiguanzhao/AirVLN_ws"))
+    parser.add_argument("--dataset", choices=["aerialvln", "aerialvln-s"], default="aerialvln")
     parser.add_argument("--split", choices=["train", "val_seen", "val_unseen", "test"], default="val_unseen")
     parser.add_argument("--episodes", type=int, default=-1)
     parser.add_argument("--output-root", type=Path)
@@ -41,9 +42,14 @@ def main():
     from llava.navigation.airvln import episode_decomposition, read_episodes
     from llava.navigation.schemas import Decomposition, Subgoal, instruction_sha256
 
-    output = args.output_root or ROOT / "data/airvln/decompositions" / args.split
+    if args.output_root is not None:
+        output = args.output_root
+    elif args.dataset == "aerialvln":
+        output = ROOT / "data/airvln/decompositions" / args.split
+    else:
+        output = ROOT / "data/airvln/decompositions/aerialvln-s" / args.split
     output.mkdir(parents=True, exist_ok=True)
-    episodes = read_episodes(args.workspace, args.split, args.episodes)
+    episodes = read_episodes(args.workspace, args.split, args.episodes, dataset=args.dataset)
     pending = []
     for episode in episodes:
         try:

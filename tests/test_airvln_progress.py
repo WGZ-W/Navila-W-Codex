@@ -109,6 +109,26 @@ def test_consecutive_infrastructure_failures_are_bounded(tmp_path):
     assert factory.call_count == 4 and progress.failed == ["0", "1"]
 
 
+def test_default_continues_after_multiple_consecutive_bad_episodes(tmp_path):
+    episodes = tasks() + [{"episode_id": "3", "scene_id": 11, "instruction": {"instruction_text": "task 3"}}]
+    progress = EvaluationProgress(tmp_path, {}, episodes)
+
+    def evaluate(env, episode, attempt):
+        if episode["episode_id"] in ("0", "1"):
+            raise AirVLNObservationError("invalid image")
+        row = result(episode)
+        if episode["episode_id"] == "2":
+            row["distance_to_goal"] = float("nan")
+        return row
+
+    progress.run(lambda: SimpleNamespace(close=lambda: None), evaluate, retries=0)
+    summary = progress.summary()
+    assert summary["failed_episode_ids"] == ["0", "1", "2"]
+    assert summary["evaluated_episodes"] == 1
+    assert summary["attempted_episodes"] == 4 and summary["unattempted_episodes"] == 0
+    assert summary["success_rate_over_expected"] == 0.25
+
+
 @pytest.fixture
 def previous_run(tmp_path):
     source = tmp_path / "old"

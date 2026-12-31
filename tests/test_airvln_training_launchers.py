@@ -179,6 +179,32 @@ def test_history_pooling_is_explicit_and_default_inherits_checkpoint(environment
     assert result.returncode != 0 and "HISTORY_OUTPUT_GRID_SIZE must be" in result.stdout
 
 
+def test_grid6_profile_preserves_full_training_and_checkpoint_policy(environment):
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts/train/airvln_history_grid6_3gpu.sh")],
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    for setting in (
+        "checkpoint-32000",
+        "--nproc_per_node=3",
+        "--history_output_grid_size\n6",
+        "--num_train_epochs\n3",
+        "--max_steps\n-1",
+        "--lora_enable\nTrue",
+        "--per_device_train_batch_size\n1",
+        "--gradient_accumulation_steps\n8",
+        "--warmup_steps\n200",
+        "--save_steps\n1000",
+        "--eval_steps\n1000",
+        "--save_total_limit\n0",
+    ):
+        assert setting in result.stdout
+    assert "tool=python complete=0 collected=1" in result.stdout
+
+
 @pytest.mark.parametrize(
     "overrides,message",
     [
@@ -211,3 +237,57 @@ def test_formal_data_preparation_wrapper_logs_and_stays_cache_only(environment, 
     assert str(tmp_path / "full_data") in result.stdout
     logs = list((tmp_path / "prepare_logs").glob("*.log"))
     assert len(logs) == 1 and "--collected-only" in logs[0].read_text()
+
+
+def test_aerialvln_s_training_profile_uses_prepared_manifests_and_formal_lora(environment, tmp_path):
+    prepared = tmp_path / "aerialvln-s"
+    old_output = tmp_path / "openfly-output"
+    s_output = tmp_path / "s-output"
+    environment.update(
+        AIRVLN_PREPARED_ROOT=str(prepared),
+        CUDA_VISIBLE_DEVICES="1,2,3",
+        GPUS_PER_NODE="4",
+        OUTPUT_DIR=str(old_output),
+        AERIALVLN_S_OUTPUT_DIR=str(s_output),
+    )
+    launcher = ROOT / "scripts/train/aerialvln_s_full_instruction.sh"
+
+    def start():
+        return subprocess.run(["bash", str(launcher)], env=environment, capture_output=True, text=True)
+
+    result = start()
+    assert result.returncode != 0
+    assert "AIRVLN_DATASET=aerialvln-s" in result.stderr
+    assert "tool=torchrun" not in result.stdout
+
+    prepared.mkdir()
+    for name in ("train.json", "dev.json"):
+        (prepared / name).write_text("{}\n")
+    df = tmp_path / "bin" / "df"
+    df.write_text('#!/bin/bash\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n"\n'
+                  'printf "disk 100000000 10 %s 1%% /data\\n" "$TEST_FREE_KIB"\n')
+    df.chmod(0o755)
+    environment.update(TEST_FREE_KIB="0", AERIALVLN_S_MIN_FREE_GIB="2")
+    result = start()
+    assert result.returncode != 0
+    assert "Insufficient checkpoint space" in result.stderr and "Available: 0 MiB" in result.stderr
+    assert not s_output.exists()
+    assert "tool=torchrun" not in result.stdout
+
+    environment["TEST_FREE_KIB"] = "2097152"
+    result = start()
+    assert result.returncode == 0, result.stdout + result.stderr
+    for setting in (
+        f"Train manifest: {prepared / 'train.json'}",
+        f"dev manifest: {prepared / 'dev.json'}",
+        f"--output_dir\n{s_output}",
+        "tool=python complete=0 collected=1",
+        "--nproc_per_node=3",
+        "--navigation_action_space\nairvln",
+        "--num_actions\n8",
+        "--lora_enable\nTrue",
+        "--history_output_grid_size\n6",
+    ):
+        assert setting in result.stdout
+    assert not old_output.exists()
+    assert list((s_output / "logs").glob("train-*.log"))

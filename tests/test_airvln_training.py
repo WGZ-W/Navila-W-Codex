@@ -105,6 +105,18 @@ def test_train_dev_partition_is_grouped_and_provenance_checked(prepared):
         airvln.validate_collected_coverage(train, dev)
 
 
+def test_aerialvln_s_requires_both_manifests_to_identify_the_s_variant(prepared):
+    train, args, _ = prepared
+    dev = airvln.AirVLNActionDataset(train.root / "dev.json", None, None, args)
+    with pytest.raises(ValueError, match="Expected aerialvln-s manifests"):
+        airvln.validate_partitions(train, dev, expected_variant="aerialvln-s")
+    train.meta["dataset_variant"] = "aerialvln-s"
+    with pytest.raises(ValueError, match="dataset variants differ"):
+        airvln.validate_partitions(train, dev)
+    dev.meta["dataset_variant"] = "aerialvln-s"
+    airvln.validate_partitions(train, dev, expected_variant="aerialvln-s")
+
+
 def test_official_validation_cannot_be_used_as_training_source(prepared):
     dataset, args, _ = prepared
     payload = json.loads(dataset.path.read_text())
