@@ -22,6 +22,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
+from llava.data.rlds_pipeline import RLDSPipelineConfig
 from llava.model.action_head import action_vector_to_id
 from llava.navigation.monotone_ot import build_alignment_cost, monotone_entropic_transport
 from llava.navigation.schemas import Subgoal, load_decomposition
@@ -178,7 +179,18 @@ def build(args) -> int:
         raise ValueError("--annotations can only be used with --alignment-method annotations")
     scorer = SigLIPSubgoalScorer(args.siglip_model_path, device=args.device)
     builder = tfds.builder("vln_history", data_dir=str(args.data_root))
-    episodes = builder.as_dataset(split=args.split, shuffle_files=False)
+    # Assign disjoint source splits before decoding. Each worker reads its own
+    # episodes rather than decoding every episode and then discarding most.
+    split = tfds.even_splits(args.split, args.num_workers)[args.worker_index]
+    pipeline = RLDSPipelineConfig(cycle_length=1, prefetch=0, threadpool_size=2)
+    episodes = builder.as_dataset(
+        split=split,
+        shuffle_files=False,
+        read_config=pipeline.read_config(tf, tfds, seed=0),
+        decoders={
+            "steps": {"observation": {"image_2": tfds.decode.SkipDecoding(), "image_3": tfds.decode.SkipDecoding()}}
+        },
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.alignment_audit_output is not None:
         if alignment_method != "monotone_ot":
@@ -189,16 +201,23 @@ def build(args) -> int:
     audit_quota += int(args.worker_index < remainder)
     written = audited = skipped_short = 0
     with args.output.open("w", encoding="utf-8") as output:
-        for episode_number, episode in enumerate(tfds.as_numpy(episodes)):
-            if episode_number % args.num_workers != args.worker_index:
-                continue
+        for episode in tfds.as_numpy(episodes):
             episode_id = str(int(episode["episode_metadata"]["episode_id"]))
             decomposition_path = args.decomposition_root / f"{episode_id}.json"
             if not decomposition_path.is_file():
                 if args.skip_missing:
                     continue
                 raise FileNotFoundError(f"missing decomposition: {decomposition_path}")
-            steps = list(episode["steps"])
+            # Retain only fields consumed by the completion scorer. In
+            # particular, never keep the eight decoded history frames per step.
+            steps = [
+                {
+                    "language_instruction": step["language_instruction"],
+                    "action": step["action"],
+                    "observation": {"image_1": step["observation"]["image_1"]},
+                }
+                for step in episode["steps"]
+            ]
             if not steps:
                 continue
             instruction = steps[0]["language_instruction"]

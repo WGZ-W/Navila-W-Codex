@@ -19,13 +19,17 @@ def test_ot_skips_short_episode_and_audits_next_valid_episode(monkeypatch, tmp_p
         {"episode_metadata": {"episode_id": 1}, "steps": [step]},
         {"episode_metadata": {"episode_id": 2}, "steps": [step, step]},
     ]
-    monkeypatch.setitem(sys.modules, "tensorflow", SimpleNamespace(config=Mock()))
+    monkeypatch.setitem(sys.modules, "tensorflow", SimpleNamespace(config=Mock(), data=SimpleNamespace(Options=Mock())))
+    reader = Mock(return_value=episodes)
     monkeypatch.setitem(
         sys.modules,
         "tensorflow_datasets",
         SimpleNamespace(
-            builder=lambda *args, **kwargs: SimpleNamespace(as_dataset=lambda **options: episodes),
+            builder=lambda *args, **kwargs: SimpleNamespace(as_dataset=reader),
             as_numpy=lambda data: data,
+            even_splits=lambda split, workers: [split],
+            ReadConfig=Mock(),
+            decode=SimpleNamespace(SkipDecoding=Mock()),
         ),
     )
     for episode_id in (1, 2):
@@ -60,6 +64,8 @@ def test_ot_skips_short_episode_and_audits_next_valid_episode(monkeypatch, tmp_p
         skip_missing=False,
     )
     assert dataset_builder.build(args) == 2
+    assert reader.call_args.kwargs["split"] == "train"
+    assert "read_config" in reader.call_args.kwargs
     assert scorer.score_all.call_count == 2
     audit.assert_called_once()
     assert audit.call_args.args[1] == "2"

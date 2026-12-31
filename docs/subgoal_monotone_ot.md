@@ -34,6 +34,19 @@ accuracy, precision, recall, F1, and Brier score.
 
 ## Commands
 
+The completion-data launcher defaults to one GPU worker. Each worker reads a
+disjoint TFDS split with bounded read/decode parallelism and no autocache or
+implicit prefetch. Only current RGB, actions and instruction text are retained
+while scoring an episode.
+
+The launcher monitors host memory using Linux `MemAvailable` and stops its
+worker process group at 65% used memory (configurable through
+`SUBGOAL_MEMORY_STOP_PERCENT`, at most 70). The guard also refuses to start when
+the host is already above this threshold. The margin reduces the chance of
+crossing 70% between samples. Other programs and instantaneous allocation spikes
+can still increase global memory use. To select the GPU, set
+`SUBGOAL_BUILD_GPUS=2` before launching.
+
 To regenerate every OpenFly training decomposition with the version 2 prompt,
 run the launcher below. It uses the local Qwen3-8B weights and the
 `qwen3-decompose` environment. The launcher uses all 32,406 episodes in the
